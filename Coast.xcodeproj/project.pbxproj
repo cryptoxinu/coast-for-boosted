@@ -1,0 +1,1400 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		001CC739728DE91BE6F6C0CF /* HeartRateInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AECAEDAFC3C7A6680127E27 /* HeartRateInbox.swift */; };
+		015DB83DB8C4AA2306397133 /* CoastWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 4A7D038782829BF65816CE54 /* CoastWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		034F462705342A58F0FC7D66 /* WatchSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C992A155658281C3A767763 /* WatchSettings.swift */; };
+		091ADC1D5EDECC390D02D2DB /* WatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B127D857C1460C8E3C027276 /* WatchTests.swift */; };
+		0A5DA81D8B6FAB70B7A2FB2C /* RideGPS.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62150C6FF16274B06C9C29B1 /* RideGPS.swift */; };
+		0B2B221465679B0C5BFAFC0A /* PlanWeather.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A2795453DAC8F204ED2601A /* PlanWeather.swift */; };
+		0E20BFD06D60AD3EF151424B /* Garage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EC0E382A7DB5035AE4BE517 /* Garage.swift */; };
+		0F89405577074A9663F9C1FC /* Protocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F2417778A2C1C986FD118CE /* Protocol.swift */; };
+		138C997ED0B7D5E37EDCE969 /* BoardArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 406B43EE00992CF65B44B736 /* BoardArtwork.swift */; };
+		13CBC5EB3BFB79C956A317DC /* PlanElevation.json in Resources */ = {isa = PBXBuildFile; fileRef = 02B853A194AA5B6E34AA7391 /* PlanElevation.json */; };
+		157C1EBB1E01E3CD25628BED /* RouteModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81497FC972D8BCEFC666142D /* RouteModel.swift */; };
+		15D25DA8A10D68A3093D57EF /* CoastWatchComplications.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 2EB618FA580B5CE2CEAC1CC1 /* CoastWatchComplications.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		188C7051A3B22A392FF23FF8 /* TripGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 995B62B1E08FBDFDFAB905DE /* TripGuide.swift */; };
+		1E1F2641E629031BB051BEB2 /* WatchLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC319520958E35C3CAF9D44D /* WatchLayout.swift */; };
+		1F3B309EF11AAC47AAF92BA3 /* RideAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31F42DC393ECDD10E04503CA /* RideAttributes.swift */; };
+		22405086C830AEF987CCBF08 /* SetupMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6FC55EC3D7F00F56DE3058E /* SetupMigration.swift */; };
+		22D6A8D0C71A374A3C0A65C0 /* ConnectionDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AABD3BEBB89374216C6D6CDF /* ConnectionDiagnostics.swift */; };
+		26B7655046C961CDA0650CC2 /* PairingGuide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 905DCA2B3BF7048B9D79D21D /* PairingGuide.swift */; };
+		2B6E799DC5761EC6847EFC31 /* HeartRate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34617E3B67649CB603D4316F /* HeartRate.swift */; };
+		2D586BD2FCB07F4A0B6732D1 /* RouteExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F53C91D53FFDDC456992945 /* RouteExport.swift */; };
+		2DF0991416F6198040A0C660 /* WidgetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D34F3C0CE1E3C0A9E260181B /* WidgetTests.swift */; };
+		2E154C30592A5921E5915B28 /* LiveSpeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = 113FF52B96E8091BB149D847 /* LiveSpeed.swift */; };
+		31C890E5832A4F40CF80356D /* LinkPhase.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93320809CC9917ACAECB8547 /* LinkPhase.swift */; };
+		339CFA6CC9F78A7AE18B14F0 /* DemoRide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C5E3BE871010C53BDCBFDE6 /* DemoRide.swift */; };
+		3785F0C77ED2639B13C925AD /* WheelSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 714EF6E4D90B77C06A642730 /* WheelSettings.swift */; };
+		37E148696689273F218EF0CA /* PlanTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7520229BBB1E8C6AF743911 /* PlanTests.swift */; };
+		393B32F95459E735F8B74FEF /* PairingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5DC12F0926399DE75C13927 /* PairingTests.swift */; };
+		3E264A99AF99C69B0473DD20 /* PlanBus.json in Resources */ = {isa = PBXBuildFile; fileRef = 71DC1EE653A1268F091E9E50 /* PlanBus.json */; };
+		4098937946437CC50AE94BBF /* GPSCalibrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58C7B416F71D46A2B67107D6 /* GPSCalibrationTests.swift */; };
+		42AC73864E8A3A1BDD70EE59 /* Dashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CEFFEFDDFA5CB7D2D58314 /* Dashboard.swift */; };
+		4860EC24BC0E6225874A795A /* BoardModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA17E2EBC432A9D00916F0B1 /* BoardModel.swift */; };
+		499B16CAEE6C9E967D7F6884 /* Mileage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B98D5CB2E7BE145481A7801 /* Mileage.swift */; };
+		499CA73C60FE2DB7AE92BDF2 /* BoardStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE7BBFB5F4CAB8702A59C5AC /* BoardStatus.swift */; };
+		4A1363D9B171EF2170084B11 /* PlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95F7989E10CF754926948BAC /* PlanView.swift */; };
+		4C8E795622F3431E3B58C2EE /* WatchSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C992A155658281C3A767763 /* WatchSettings.swift */; };
+		4D50E6B97F585DF0D8C1E282 /* RideHeartRateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54CCE2CAAFEF1E3FCB629F57 /* RideHeartRateViews.swift */; };
+		4FE399B9ACC96491F4DF2F41 /* CoastWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = 4AA48FBA965A9D1A8C30D9E4 /* CoastWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		50A60A274F7EE295ABA094E9 /* WatchRide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 036EFD513FBC500E6C965F91 /* WatchRide.swift */; };
+		50A9D9829E62AFBE27D8CBD8 /* WidgetSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B9CB1A7D788D9F8234F3F65 /* WidgetSnapshot.swift */; };
+		51CB89BF2B1C3B15AE8D2C7B /* RideWorkout.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5211F1718BE23B65DB58E68C /* RideWorkout.swift */; };
+		5338B9DB2331E588D6FFCDBA /* TripGuideTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CE59C5CDC75F425182CFBDA /* TripGuideTests.swift */; };
+		53599C79BCA2EE1C6C200EB7 /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 65286AB397BE2090F2FCF67D /* WidgetKit.framework */; };
+		53A7B7AB34F081DA636358D2 /* Accessories.swift in Sources */ = {isa = PBXBuildFile; fileRef = 096702D2375F1091CBD4EC4B /* Accessories.swift */; };
+		5595399F94E7E3E663F5387A /* IntegrationPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AD9DB62CD8FB047D2E0D7D7 /* IntegrationPolicyTests.swift */; };
+		56CB954419823DBB83E37D37 /* ConnectionPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38F1801DA534A4B36CFA9385 /* ConnectionPolicy.swift */; };
+		58AC40EC17C613748D2D03AF /* RideMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 820030C026039809CF1F9889 /* RideMap.swift */; };
+		58C4D2713D18C98E63E53637 /* PlanEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA6E6E248C197F11E5B7EC7A /* PlanEngine.swift */; };
+		59611681155C2F327E84636F /* BoardAdvertisement.swift in Sources */ = {isa = PBXBuildFile; fileRef = C098BFC99EF2FBE60C76BA16 /* BoardAdvertisement.swift */; };
+		5B35808724243967938464ED /* RideHeartRateAnalysis.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9835DC606753AFF00F50A8B1 /* RideHeartRateAnalysis.swift */; };
+		5B5D097B9E32F0DA764CC5FB /* TripGuideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE866EBF1600FD8CD4DD6972 /* TripGuideView.swift */; };
+		5ECDC5F3B9C342CD67D344B3 /* RoadQualityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CBBB6877EB6241B0602FF35 /* RoadQualityTests.swift */; };
+		61D10878E4CD4E418E294536 /* PassiveCalibrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD9B36345DA2E6625CCA99E9 /* PassiveCalibrationTests.swift */; };
+		6251DE371BA6A17ED86A3170 /* ReviewScreens.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB9730E7549A61DB6524C67D /* ReviewScreens.swift */; };
+		63281F1A2772C0A6DCE23B41 /* WatchReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3227093E56F3AE8DA2976B42 /* WatchReceiver.swift */; };
+		648138C8C314E839FBD3AF6D /* WatchRideController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A393A1A56BAC92DE739C78 /* WatchRideController.swift */; };
+		6891CBDA84AF3EB49CB51821 /* WidgetSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B9CB1A7D788D9F8234F3F65 /* WidgetSnapshot.swift */; };
+		696DCE42064D92529B513CCF /* FeatureAuditTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D80712E94BF6967EE865120 /* FeatureAuditTests.swift */; };
+		70FCACC38EF027E46E2370C7 /* RideList.swift in Sources */ = {isa = PBXBuildFile; fileRef = B02D3489D3AD455BEF86E7CA /* RideList.swift */; };
+		7230BB2CDF4F83A11FDDDC2E /* GPSCalibration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 544D2D74B0D7BAE7B362161F /* GPSCalibration.swift */; };
+		7264486C864BC021EE618EEF /* RideExtras.swift in Sources */ = {isa = PBXBuildFile; fileRef = 745AA8102B4C0D27BCCAB076 /* RideExtras.swift */; };
+		743C619B95C30A1325D1166E /* HeartRateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35574DDFA88BB099C29F7966 /* HeartRateTests.swift */; };
+		754A06609E9CC44778C779CE /* BoardPhoto.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC07FBA5A553419B399E35B /* BoardPhoto.swift */; };
+		78444BF359F875654FF67041 /* RideAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 31F42DC393ECDD10E04503CA /* RideAttributes.swift */; };
+		795778D822B4EC3AD6553A85 /* PlanSample.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9B07506B0FF000083F10B39 /* PlanSample.swift */; };
+		7D8A7CF80F11604869B78273 /* BoardWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A855C8A5C6301D3C1D849A8 /* BoardWidget.swift */; };
+		7F1DD15B20EB692580C7D0BA /* RideModes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 514D564496B30FE6EC32B919 /* RideModes.swift */; };
+		7F99DE9CB76A310CA81CDC78 /* ModeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D6742F7BB455D6AB64B4BD9 /* ModeTests.swift */; };
+		8108D1022138CC5C578FC9F3 /* CoastWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E34FBA54456D3FE2C48646DB /* CoastWatchApp.swift */; };
+		85BA1153AE75EA203FAEFA10 /* PlanModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FB1E3E51D950FD67EADFF53 /* PlanModel.swift */; };
+		8ADCEFF2F54FA96B38EE0BCC /* WidgetBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BB1617392E113300A13F25F /* WidgetBridge.swift */; };
+		8AF4A7ED7494202F0804C26F /* PlanStreets.json in Resources */ = {isa = PBXBuildFile; fileRef = 5A7908E95392F44E3502E785 /* PlanStreets.json */; };
+		8B205A8567CA95DF369C934B /* Instruments.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0144664F556AC786AEA4BE3D /* Instruments.swift */; };
+		8B3EF8E56AF80324AE6942A5 /* PlanLive.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAFA31D65511F5F817E35B39 /* PlanLive.swift */; };
+		8CC9700D610CE94311142C4D /* WatchSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C992A155658281C3A767763 /* WatchSettings.swift */; };
+		8E05B9697D5EB2311E8A2B42 /* PlanMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 924925A8F853357B9EA937D6 /* PlanMap.swift */; };
+		8E8B5CD8A54A3E85E34EB67C /* WatchLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC319520958E35C3CAF9D44D /* WatchLayout.swift */; };
+		8F129EBAD0531D294B22B345 /* ControllerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43406D0B9C60615B94E17A52 /* ControllerView.swift */; };
+		8FD0CD1FAFA4B0ED178D978B /* BoardModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07AF1C3DA6021D7F98DE6504 /* BoardModelTests.swift */; };
+		90BC785D61C73CDA358B7B0B /* MileageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A691F0D3ED50933D0C7D1E5C /* MileageView.swift */; };
+		9431235E9485783549095E37 /* RouteRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC11FA7153B02A0DA919663D /* RouteRecorder.swift */; };
+		943AF40731F7221EA9E83800 /* RideActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDB926F2C923C01501A69843 /* RideActivity.swift */; };
+		94F53CBC7DD8636C7DD03AC7 /* BoardArtworkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93059CA06B78A21964336B59 /* BoardArtworkTests.swift */; };
+		953485D0B02EE27CB82A9431 /* PassiveCalibration.swift in Sources */ = {isa = PBXBuildFile; fileRef = C97D03C7AC55A2A2C600EF89 /* PassiveCalibration.swift */; };
+		962F97075B6373441E106850 /* RideActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E44D0EABAA7414E9AA336AF /* RideActivityWidget.swift */; };
+		983C64B9E60E0BB533193F8A /* Rides.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD4AB07C48E32BFF17AA9C07 /* Rides.swift */; };
+		9E1D02393680FA10544D69E8 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 76FD6E1D65D420D9B1C8956A /* SwiftUI.framework */; };
+		9F54F7D9BF5CF83CE84EB9C4 /* BoardSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5286DC1F7D77179D88F2B48D /* BoardSession.swift */; };
+		A01E0032BA148DB6C5245962 /* RideBehaviorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1FA07F653FBB40DBA0172ED /* RideBehaviorTests.swift */; };
+		A34F0FCACAD6CE6FD745F436 /* HeartRate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34617E3B67649CB603D4316F /* HeartRate.swift */; };
+		A4825F1F8DDAEB4EA956A824 /* CoastUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77D9642DEDBCA33BE84156AE /* CoastUITests.swift */; };
+		A5C06D70219ABF4ACE07781D /* RideEnergy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5418AE993B650D6FB17155AD /* RideEnergy.swift */; };
+		A9AA0256375986108B89B582 /* RideLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = D52CB2B4118914C18B63779D /* RideLog.swift */; };
+		AAA8E4C2427DED8E41970CBB /* PlanSubway.json in Resources */ = {isa = PBXBuildFile; fileRef = 948A64F1C2983E0AEA70AE1B /* PlanSubway.json */; };
+		AB21DCAB65720015A567BB57 /* PlanRange.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E69F5AF89B0A05F83728051 /* PlanRange.swift */; };
+		AE17E06153D6239608CE2B28 /* WatchComplication.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3CAFF287C04D3B1C775F228 /* WatchComplication.swift */; };
+		AE49103909C630AD0D0A89F9 /* CoastWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = C63663F795984A5EFCCD6535 /* CoastWidgets.swift */; };
+		AFA7465F9E1A79B9E821C573 /* PlanParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = B29E61C2410C92512B53ECDF /* PlanParts.swift */; };
+		B07BA802C490635DA2A1EA9E /* RideSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = B885C283BEF9F4491B41C27C /* RideSummary.swift */; };
+		B113B13D80780DB236368F89 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = FA05406F061C2A45B0A764CF /* Assets.xcassets */; };
+		B70B5D65B316748EF9256223 /* WatchSender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 490C8D4922CF2AFAC11849D4 /* WatchSender.swift */; };
+		C19F8BAB8604A12CA738BAD8 /* WatchComplication.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3CAFF287C04D3B1C775F228 /* WatchComplication.swift */; };
+		C26FAE059BA400ECAC1700A2 /* WatchPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = B42908D6808B6FE336C3E55E /* WatchPacket.swift */; };
+		C7C7102C6A879BE5BA66062D /* ReleaseSafetyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72E0C103AE3DE8D359CA9D4B /* ReleaseSafetyTests.swift */; };
+		C8C8EE1CF77C192E5D781E0D /* RouteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F754E5419CCEF8FC4E38D49C /* RouteTests.swift */; };
+		C90A20BDD175B594F11556A8 /* CoastTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6891C074674150B134CF4391 /* CoastTests.swift */; };
+		C9CCB0F485A20634D0BA04B6 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A32EBED183E086E64394A764 /* Assets.xcassets */; };
+		CF0AD2334616ABFBE03591DE /* BoardWidgetViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F20987AF84DEB0DC991CF86 /* BoardWidgetViews.swift */; };
+		CFF31709878284FBD296327E /* RideInsightsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDBE678378A0635B4AFAE4F4 /* RideInsightsViews.swift */; };
+		D316A74C41D85EE8666F68D5 /* BeamsSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B544DA35134B755A557F09F8 /* BeamsSettingsTests.swift */; };
+		D3B876629B062FDD3AA6DAEB /* RangeModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4B8AAF2BF2C5CC6F63A9217 /* RangeModel.swift */; };
+		D66070D9BA4140D976C0FC27 /* Telemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A0C40F45C897DD16EF3535B /* Telemetry.swift */; };
+		D7DEFDBE7FE653A0ED4E9E34 /* RangeSimulationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D372859BB730B3E7457BA92B /* RangeSimulationTests.swift */; };
+		D944DCDE5F5F748FDA2A5728 /* RideDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 259288580A3E03269547B48D /* RideDetailView.swift */; };
+		DAA60B65B9A6BF30687D6381 /* LinkFixesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C4036AF4AE4112FCC7C677E /* LinkFixesTests.swift */; };
+		DAC887112D9B996953725CDD /* BeamsTransaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D907B897C38D6462D5BC4B4 /* BeamsTransaction.swift */; };
+		DB235BF9B8D42A04FD13CAF1 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 760C995D06607149193A23E0 /* PrivacyInfo.xcprivacy */; };
+		DC2870E88EE207503F784BC6 /* WatchPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = B42908D6808B6FE336C3E55E /* WatchPacket.swift */; };
+		DC521E840E250E3DB2E5781A /* CalibrationCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDCD114129A118A246442B4A /* CalibrationCard.swift */; };
+		E0312CA0FDA53BB43E12F9E4 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 0D153F9E6993B4F3182D3136 /* PrivacyInfo.xcprivacy */; };
+		E2F06C7DD822EA5B645A45CF /* ModeTransaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C385DCDC47DF4924AE07DC1 /* ModeTransaction.swift */; };
+		E43B2ACD433923E44CB22497 /* RideEvents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1369CCEBD4FC34CC2642AABE /* RideEvents.swift */; };
+		E73AF509D23354CF79E2D943 /* WatchPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = B42908D6808B6FE336C3E55E /* WatchPacket.swift */; };
+		EAABEBB5EC6791192E9D4889 /* RideEnergyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFC306B97FC3D4341FDBA340 /* RideEnergyTests.swift */; };
+		EB7E525CB266927872CFD2DF /* WatchComplication.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3CAFF287C04D3B1C775F228 /* WatchComplication.swift */; };
+		EC008C6C39BB5E718D6A7C7A /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 1953434FD9D1BF187EE52FBB /* PrivacyInfo.xcprivacy */; };
+		EDA26AE98A2D6DC9C17CCF1B /* FinishedRideCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07CCFC60B014DC3819B13760 /* FinishedRideCard.swift */; };
+		EDE8589BBF5003623506857A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9C9ABEE64FF5D1A2B8D729BB /* Assets.xcassets */; };
+		EEDE656FDE7E544BA719C95A /* DiscoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 270CAC1030306DAD126E5687 /* DiscoveryTests.swift */; };
+		F051865028E9342BEA998E26 /* CoastApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4884B690510E436DF222710F /* CoastApp.swift */; };
+		F480416CE553E94CCDFFEE46 /* PlanStreets.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8C6379000BCA314ED973B6F /* PlanStreets.swift */; };
+		F722FA327843A892698FD33F /* TripGuideUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B14A6740599C42619F9BD1A7 /* TripGuideUITests.swift */; };
+		F768AEB4BA76B827721878D4 /* SpeedDisplayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03ED5602F54374A1697A9171 /* SpeedDisplayTests.swift */; };
+		F7D345F4772F78161A4D1505 /* WatchLaunch.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC498A49CB84B962A0035946 /* WatchLaunch.swift */; };
+		FA5FFB858494CBB94366F161 /* UIFixesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65188C011D8873B685F4E17B /* UIFixesTests.swift */; };
+		FAC5C97FA2C1DBE2C7DF27CC /* CoastComplications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01C24A048CAC198DB1BC82CB /* CoastComplications.swift */; };
+		FACAD3DA88E2B947C66092A9 /* PlanTransit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2666D69B7EF66C2F0B4812BE /* PlanTransit.swift */; };
+		FB855006156686BE65436505 /* WatchLaunch.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC498A49CB84B962A0035946 /* WatchLaunch.swift */; };
+		FE8AEE9F74A469F956D99F81 /* WatchRide.swift in Sources */ = {isa = PBXBuildFile; fileRef = 036EFD513FBC500E6C965F91 /* WatchRide.swift */; };
+		FF142CBFB3D6A15E6750317F /* DashboardSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5420D2993FC4C5C72B261698 /* DashboardSettings.swift */; };
+		FF99ACBE84D36DB93D8C0732 /* LinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D45C9F038D1D6057299C7900 /* LinkTests.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		1FE84F74CB000AEBC6170CFE /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1BF3A8548E14515333D43985 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F373F3F687F162F4BBEE8D5A;
+			remoteInfo = CoastWatch;
+		};
+		2814582E658ED019EEC175C2 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1BF3A8548E14515333D43985 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 0641B96B2F26702ACC363FF8;
+			remoteInfo = CoastWidgets;
+		};
+		4804B1F8321F0F898CEBEFE5 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1BF3A8548E14515333D43985 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C427245E03F27B4120BF8567;
+			remoteInfo = Coast;
+		};
+		60C4C297F1F58A08C9468508 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1BF3A8548E14515333D43985 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C427245E03F27B4120BF8567;
+			remoteInfo = Coast;
+		};
+		EE52CC02407C07667F6D8826 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1BF3A8548E14515333D43985 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C69BA7708CBEAA124EF79623;
+			remoteInfo = CoastWatchComplications;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		8DA6753681F29EFD5D5FDB15 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				15D25DA8A10D68A3093D57EF /* CoastWatchComplications.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A62179FDD906B7A2E4443593 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				015DB83DB8C4AA2306397133 /* CoastWidgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F5248AD064C1E67F126037DA /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+			dstSubfolderSpec = 16;
+			files = (
+				4FE399B9ACC96491F4DF2F41 /* CoastWatch.app in Embed Watch Content */,
+			);
+			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		0144664F556AC786AEA4BE3D /* Instruments.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Instruments.swift; sourceTree = "<group>"; };
+		01C24A048CAC198DB1BC82CB /* CoastComplications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoastComplications.swift; sourceTree = "<group>"; };
+		02B853A194AA5B6E34AA7391 /* PlanElevation.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = PlanElevation.json; sourceTree = "<group>"; };
+		036EFD513FBC500E6C965F91 /* WatchRide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRide.swift; sourceTree = "<group>"; };
+		03ED5602F54374A1697A9171 /* SpeedDisplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedDisplayTests.swift; sourceTree = "<group>"; };
+		07AF1C3DA6021D7F98DE6504 /* BoardModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardModelTests.swift; sourceTree = "<group>"; };
+		07CCFC60B014DC3819B13760 /* FinishedRideCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FinishedRideCard.swift; sourceTree = "<group>"; };
+		096702D2375F1091CBD4EC4B /* Accessories.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Accessories.swift; sourceTree = "<group>"; };
+		0A2795453DAC8F204ED2601A /* PlanWeather.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanWeather.swift; sourceTree = "<group>"; };
+		0A855C8A5C6301D3C1D849A8 /* BoardWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardWidget.swift; sourceTree = "<group>"; };
+		0B9CB1A7D788D9F8234F3F65 /* WidgetSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSnapshot.swift; sourceTree = "<group>"; };
+		0D153F9E6993B4F3182D3136 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		0F53C91D53FFDDC456992945 /* RouteExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteExport.swift; sourceTree = "<group>"; };
+		113FF52B96E8091BB149D847 /* LiveSpeed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveSpeed.swift; sourceTree = "<group>"; };
+		1369CCEBD4FC34CC2642AABE /* RideEvents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideEvents.swift; sourceTree = "<group>"; };
+		14CEFFEFDDFA5CB7D2D58314 /* Dashboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dashboard.swift; sourceTree = "<group>"; };
+		1621279E3D3C8B867A4CDF03 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		1696F4556C55EBA23F267851 /* CoastUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CoastUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		18AA02C775E5B764A9360A11 /* Coast.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Coast.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1953434FD9D1BF187EE52FBB /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		1AECAEDAFC3C7A6680127E27 /* HeartRateInbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeartRateInbox.swift; sourceTree = "<group>"; };
+		1BB1617392E113300A13F25F /* WidgetBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetBridge.swift; sourceTree = "<group>"; };
+		259288580A3E03269547B48D /* RideDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideDetailView.swift; sourceTree = "<group>"; };
+		2666D69B7EF66C2F0B4812BE /* PlanTransit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanTransit.swift; sourceTree = "<group>"; };
+		270CAC1030306DAD126E5687 /* DiscoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoveryTests.swift; sourceTree = "<group>"; };
+		2CE59C5CDC75F425182CFBDA /* TripGuideTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TripGuideTests.swift; sourceTree = "<group>"; };
+		2D907B897C38D6462D5BC4B4 /* BeamsTransaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BeamsTransaction.swift; sourceTree = "<group>"; };
+		2EB618FA580B5CE2CEAC1CC1 /* CoastWatchComplications.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CoastWatchComplications.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		31F42DC393ECDD10E04503CA /* RideAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideAttributes.swift; sourceTree = "<group>"; };
+		3227093E56F3AE8DA2976B42 /* WatchReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchReceiver.swift; sourceTree = "<group>"; };
+		34617E3B67649CB603D4316F /* HeartRate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeartRate.swift; sourceTree = "<group>"; };
+		35574DDFA88BB099C29F7966 /* HeartRateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HeartRateTests.swift; sourceTree = "<group>"; };
+		38F1801DA534A4B36CFA9385 /* ConnectionPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionPolicy.swift; sourceTree = "<group>"; };
+		3F20987AF84DEB0DC991CF86 /* BoardWidgetViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardWidgetViews.swift; sourceTree = "<group>"; };
+		406B43EE00992CF65B44B736 /* BoardArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardArtwork.swift; sourceTree = "<group>"; };
+		43406D0B9C60615B94E17A52 /* ControllerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControllerView.swift; sourceTree = "<group>"; };
+		4884B690510E436DF222710F /* CoastApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoastApp.swift; sourceTree = "<group>"; };
+		490C8D4922CF2AFAC11849D4 /* WatchSender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSender.swift; sourceTree = "<group>"; };
+		4A7D038782829BF65816CE54 /* CoastWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = CoastWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		4AA48FBA965A9D1A8C30D9E4 /* CoastWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CoastWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4B98D5CB2E7BE145481A7801 /* Mileage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mileage.swift; sourceTree = "<group>"; };
+		4C992A155658281C3A767763 /* WatchSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSettings.swift; sourceTree = "<group>"; };
+		4E44D0EABAA7414E9AA336AF /* RideActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideActivityWidget.swift; sourceTree = "<group>"; };
+		514D564496B30FE6EC32B919 /* RideModes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideModes.swift; sourceTree = "<group>"; };
+		5211F1718BE23B65DB58E68C /* RideWorkout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideWorkout.swift; sourceTree = "<group>"; };
+		5286DC1F7D77179D88F2B48D /* BoardSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardSession.swift; sourceTree = "<group>"; };
+		5418AE993B650D6FB17155AD /* RideEnergy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideEnergy.swift; sourceTree = "<group>"; };
+		5420D2993FC4C5C72B261698 /* DashboardSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardSettings.swift; sourceTree = "<group>"; };
+		544D2D74B0D7BAE7B362161F /* GPSCalibration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GPSCalibration.swift; sourceTree = "<group>"; };
+		54CCE2CAAFEF1E3FCB629F57 /* RideHeartRateViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideHeartRateViews.swift; sourceTree = "<group>"; };
+		54E96654815FEB0B8C21D5BA /* CoastComplications.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CoastComplications.entitlements; sourceTree = "<group>"; };
+		58C7B416F71D46A2B67107D6 /* GPSCalibrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GPSCalibrationTests.swift; sourceTree = "<group>"; };
+		5A7908E95392F44E3502E785 /* PlanStreets.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = PlanStreets.json; sourceTree = "<group>"; };
+		5C5E3BE871010C53BDCBFDE6 /* DemoRide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoRide.swift; sourceTree = "<group>"; };
+		5D49A62F685C8A897EB64B5A /* CoastWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CoastWidgets.entitlements; sourceTree = "<group>"; };
+		62150C6FF16274B06C9C29B1 /* RideGPS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideGPS.swift; sourceTree = "<group>"; };
+		65188C011D8873B685F4E17B /* UIFixesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIFixesTests.swift; sourceTree = "<group>"; };
+		65286AB397BE2090F2FCF67D /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
+		6891C074674150B134CF4391 /* CoastTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoastTests.swift; sourceTree = "<group>"; };
+		6AD9DB62CD8FB047D2E0D7D7 /* IntegrationPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntegrationPolicyTests.swift; sourceTree = "<group>"; };
+		6ADD6B1A7636CACA71B85D14 /* CoastTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CoastTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		6D6742F7BB455D6AB64B4BD9 /* ModeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModeTests.swift; sourceTree = "<group>"; };
+		6D80712E94BF6967EE865120 /* FeatureAuditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeatureAuditTests.swift; sourceTree = "<group>"; };
+		6FB1E3E51D950FD67EADFF53 /* PlanModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanModel.swift; sourceTree = "<group>"; };
+		714EF6E4D90B77C06A642730 /* WheelSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WheelSettings.swift; sourceTree = "<group>"; };
+		71DC1EE653A1268F091E9E50 /* PlanBus.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = PlanBus.json; sourceTree = "<group>"; };
+		72E0C103AE3DE8D359CA9D4B /* ReleaseSafetyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReleaseSafetyTests.swift; sourceTree = "<group>"; };
+		745AA8102B4C0D27BCCAB076 /* RideExtras.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideExtras.swift; sourceTree = "<group>"; };
+		760C995D06607149193A23E0 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		76FD6E1D65D420D9B1C8956A /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
+		77D9642DEDBCA33BE84156AE /* CoastUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoastUITests.swift; sourceTree = "<group>"; };
+		7C385DCDC47DF4924AE07DC1 /* ModeTransaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModeTransaction.swift; sourceTree = "<group>"; };
+		7CBBB6877EB6241B0602FF35 /* RoadQualityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoadQualityTests.swift; sourceTree = "<group>"; };
+		7E69F5AF89B0A05F83728051 /* PlanRange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanRange.swift; sourceTree = "<group>"; };
+		7EC0E382A7DB5035AE4BE517 /* Garage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Garage.swift; sourceTree = "<group>"; };
+		81497FC972D8BCEFC666142D /* RouteModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteModel.swift; sourceTree = "<group>"; };
+		820030C026039809CF1F9889 /* RideMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideMap.swift; sourceTree = "<group>"; };
+		8A0C40F45C897DD16EF3535B /* Telemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Telemetry.swift; sourceTree = "<group>"; };
+		8C4036AF4AE4112FCC7C677E /* LinkFixesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkFixesTests.swift; sourceTree = "<group>"; };
+		905DCA2B3BF7048B9D79D21D /* PairingGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingGuide.swift; sourceTree = "<group>"; };
+		924925A8F853357B9EA937D6 /* PlanMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanMap.swift; sourceTree = "<group>"; };
+		925054E123FC79D37134213A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		93059CA06B78A21964336B59 /* BoardArtworkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardArtworkTests.swift; sourceTree = "<group>"; };
+		93320809CC9917ACAECB8547 /* LinkPhase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkPhase.swift; sourceTree = "<group>"; };
+		948A64F1C2983E0AEA70AE1B /* PlanSubway.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = PlanSubway.json; sourceTree = "<group>"; };
+		95F7989E10CF754926948BAC /* PlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanView.swift; sourceTree = "<group>"; };
+		96E63EB1BD48A7F0B37F2FE1 /* Coast.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Coast.entitlements; sourceTree = "<group>"; };
+		9835DC606753AFF00F50A8B1 /* RideHeartRateAnalysis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideHeartRateAnalysis.swift; sourceTree = "<group>"; };
+		995B62B1E08FBDFDFAB905DE /* TripGuide.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TripGuide.swift; sourceTree = "<group>"; };
+		9C9ABEE64FF5D1A2B8D729BB /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		9F2417778A2C1C986FD118CE /* Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Protocol.swift; sourceTree = "<group>"; };
+		A32EBED183E086E64394A764 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A691F0D3ED50933D0C7D1E5C /* MileageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MileageView.swift; sourceTree = "<group>"; };
+		A77ABF7742894883F4EEA631 /* CoastWatch.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = CoastWatch.entitlements; sourceTree = "<group>"; };
+		A9A393A1A56BAC92DE739C78 /* WatchRideController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRideController.swift; sourceTree = "<group>"; };
+		AA17E2EBC432A9D00916F0B1 /* BoardModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardModel.swift; sourceTree = "<group>"; };
+		AABD3BEBB89374216C6D6CDF /* ConnectionDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionDiagnostics.swift; sourceTree = "<group>"; };
+		AAFA31D65511F5F817E35B39 /* PlanLive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanLive.swift; sourceTree = "<group>"; };
+		ACC07FBA5A553419B399E35B /* BoardPhoto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardPhoto.swift; sourceTree = "<group>"; };
+		B02D3489D3AD455BEF86E7CA /* RideList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideList.swift; sourceTree = "<group>"; };
+		B127D857C1460C8E3C027276 /* WatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchTests.swift; sourceTree = "<group>"; };
+		B14A6740599C42619F9BD1A7 /* TripGuideUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TripGuideUITests.swift; sourceTree = "<group>"; };
+		B29E61C2410C92512B53ECDF /* PlanParts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanParts.swift; sourceTree = "<group>"; };
+		B42908D6808B6FE336C3E55E /* WatchPacket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchPacket.swift; sourceTree = "<group>"; };
+		B544DA35134B755A557F09F8 /* BeamsSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BeamsSettingsTests.swift; sourceTree = "<group>"; };
+		B6FC55EC3D7F00F56DE3058E /* SetupMigration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupMigration.swift; sourceTree = "<group>"; };
+		B7520229BBB1E8C6AF743911 /* PlanTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanTests.swift; sourceTree = "<group>"; };
+		B885C283BEF9F4491B41C27C /* RideSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideSummary.swift; sourceTree = "<group>"; };
+		BC11FA7153B02A0DA919663D /* RouteRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteRecorder.swift; sourceTree = "<group>"; };
+		BD4AB07C48E32BFF17AA9C07 /* Rides.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rides.swift; sourceTree = "<group>"; };
+		BDBE678378A0635B4AFAE4F4 /* RideInsightsViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideInsightsViews.swift; sourceTree = "<group>"; };
+		C098BFC99EF2FBE60C76BA16 /* BoardAdvertisement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardAdvertisement.swift; sourceTree = "<group>"; };
+		C63663F795984A5EFCCD6535 /* CoastWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoastWidgets.swift; sourceTree = "<group>"; };
+		C8C6379000BCA314ED973B6F /* PlanStreets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanStreets.swift; sourceTree = "<group>"; };
+		C97D03C7AC55A2A2C600EF89 /* PassiveCalibration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PassiveCalibration.swift; sourceTree = "<group>"; };
+		CC319520958E35C3CAF9D44D /* WatchLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchLayout.swift; sourceTree = "<group>"; };
+		CE7D192C8A45C3212E407F6A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		CFC306B97FC3D4341FDBA340 /* RideEnergyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideEnergyTests.swift; sourceTree = "<group>"; };
+		D34F3C0CE1E3C0A9E260181B /* WidgetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetTests.swift; sourceTree = "<group>"; };
+		D372859BB730B3E7457BA92B /* RangeSimulationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RangeSimulationTests.swift; sourceTree = "<group>"; };
+		D45C9F038D1D6057299C7900 /* LinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkTests.swift; sourceTree = "<group>"; };
+		D52CB2B4118914C18B63779D /* RideLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideLog.swift; sourceTree = "<group>"; };
+		DD9B36345DA2E6625CCA99E9 /* PassiveCalibrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PassiveCalibrationTests.swift; sourceTree = "<group>"; };
+		DE7BBFB5F4CAB8702A59C5AC /* BoardStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardStatus.swift; sourceTree = "<group>"; };
+		DE866EBF1600FD8CD4DD6972 /* TripGuideView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TripGuideView.swift; sourceTree = "<group>"; };
+		E1FA07F653FBB40DBA0172ED /* RideBehaviorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideBehaviorTests.swift; sourceTree = "<group>"; };
+		E34FBA54456D3FE2C48646DB /* CoastWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoastWatchApp.swift; sourceTree = "<group>"; };
+		E3CAFF287C04D3B1C775F228 /* WatchComplication.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchComplication.swift; sourceTree = "<group>"; };
+		E9B07506B0FF000083F10B39 /* PlanSample.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanSample.swift; sourceTree = "<group>"; };
+		EA6E6E248C197F11E5B7EC7A /* PlanEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlanEngine.swift; sourceTree = "<group>"; };
+		EB9730E7549A61DB6524C67D /* ReviewScreens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewScreens.swift; sourceTree = "<group>"; };
+		ED51814A62D53A2F1DB3D175 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		EDCD114129A118A246442B4A /* CalibrationCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalibrationCard.swift; sourceTree = "<group>"; };
+		F4B8AAF2BF2C5CC6F63A9217 /* RangeModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RangeModel.swift; sourceTree = "<group>"; };
+		F5DC12F0926399DE75C13927 /* PairingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingTests.swift; sourceTree = "<group>"; };
+		F754E5419CCEF8FC4E38D49C /* RouteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteTests.swift; sourceTree = "<group>"; };
+		FA05406F061C2A45B0A764CF /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		FC498A49CB84B962A0035946 /* WatchLaunch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchLaunch.swift; sourceTree = "<group>"; };
+		FDB926F2C923C01501A69843 /* RideActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RideActivity.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		22274E6E334EC387B722DC7B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				53599C79BCA2EE1C6C200EB7 /* WidgetKit.framework in Frameworks */,
+				9E1D02393680FA10544D69E8 /* SwiftUI.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		0453A9897DD4894D32E2E125 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				C098BFC99EF2FBE60C76BA16 /* BoardAdvertisement.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		1278C3F825845D90BE958E0A /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				B544DA35134B755A557F09F8 /* BeamsSettingsTests.swift */,
+				93059CA06B78A21964336B59 /* BoardArtworkTests.swift */,
+				07AF1C3DA6021D7F98DE6504 /* BoardModelTests.swift */,
+				6891C074674150B134CF4391 /* CoastTests.swift */,
+				270CAC1030306DAD126E5687 /* DiscoveryTests.swift */,
+				6D80712E94BF6967EE865120 /* FeatureAuditTests.swift */,
+				58C7B416F71D46A2B67107D6 /* GPSCalibrationTests.swift */,
+				35574DDFA88BB099C29F7966 /* HeartRateTests.swift */,
+				6AD9DB62CD8FB047D2E0D7D7 /* IntegrationPolicyTests.swift */,
+				8C4036AF4AE4112FCC7C677E /* LinkFixesTests.swift */,
+				D45C9F038D1D6057299C7900 /* LinkTests.swift */,
+				6D6742F7BB455D6AB64B4BD9 /* ModeTests.swift */,
+				F5DC12F0926399DE75C13927 /* PairingTests.swift */,
+				DD9B36345DA2E6625CCA99E9 /* PassiveCalibrationTests.swift */,
+				B7520229BBB1E8C6AF743911 /* PlanTests.swift */,
+				D372859BB730B3E7457BA92B /* RangeSimulationTests.swift */,
+				72E0C103AE3DE8D359CA9D4B /* ReleaseSafetyTests.swift */,
+				E1FA07F653FBB40DBA0172ED /* RideBehaviorTests.swift */,
+				CFC306B97FC3D4341FDBA340 /* RideEnergyTests.swift */,
+				7CBBB6877EB6241B0602FF35 /* RoadQualityTests.swift */,
+				F754E5419CCEF8FC4E38D49C /* RouteTests.swift */,
+				03ED5602F54374A1697A9171 /* SpeedDisplayTests.swift */,
+				2CE59C5CDC75F425182CFBDA /* TripGuideTests.swift */,
+				65188C011D8873B685F4E17B /* UIFixesTests.swift */,
+				B127D857C1460C8E3C027276 /* WatchTests.swift */,
+				D34F3C0CE1E3C0A9E260181B /* WidgetTests.swift */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		245AFCC189EEA0A76621AE53 /* Widgets */ = {
+			isa = PBXGroup;
+			children = (
+				A32EBED183E086E64394A764 /* Assets.xcassets */,
+				0A855C8A5C6301D3C1D849A8 /* BoardWidget.swift */,
+				3F20987AF84DEB0DC991CF86 /* BoardWidgetViews.swift */,
+				5D49A62F685C8A897EB64B5A /* CoastWidgets.entitlements */,
+				C63663F795984A5EFCCD6535 /* CoastWidgets.swift */,
+				925054E123FC79D37134213A /* Info.plist */,
+				4E44D0EABAA7414E9AA336AF /* RideActivityWidget.swift */,
+			);
+			path = Widgets;
+			sourceTree = "<group>";
+		};
+		3B773B8F51726199413CBCD2 /* WatchComplications */ = {
+			isa = PBXGroup;
+			children = (
+				54E96654815FEB0B8C21D5BA /* CoastComplications.entitlements */,
+				01C24A048CAC198DB1BC82CB /* CoastComplications.swift */,
+				ED51814A62D53A2F1DB3D175 /* Info.plist */,
+				760C995D06607149193A23E0 /* PrivacyInfo.xcprivacy */,
+			);
+			path = WatchComplications;
+			sourceTree = "<group>";
+		};
+		94050C45674F7EAB22B2FE18 = {
+			isa = PBXGroup;
+			children = (
+				F9AF4C67AFD649DD3B265F36 /* Coast */,
+				0453A9897DD4894D32E2E125 /* Shared */,
+				1278C3F825845D90BE958E0A /* Tests */,
+				EE2B9A8E5EAEF217C8161BEE /* UITests */,
+				B867BE0DFC6CD5123087C281 /* Watch */,
+				3B773B8F51726199413CBCD2 /* WatchComplications */,
+				245AFCC189EEA0A76621AE53 /* Widgets */,
+				DACA2DCB23D7D66F32879C93 /* Frameworks */,
+				A90B45218D796C2EAEBD9096 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A90B45218D796C2EAEBD9096 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				18AA02C775E5B764A9360A11 /* Coast.app */,
+				6ADD6B1A7636CACA71B85D14 /* CoastTests.xctest */,
+				1696F4556C55EBA23F267851 /* CoastUITests.xctest */,
+				4AA48FBA965A9D1A8C30D9E4 /* CoastWatch.app */,
+				2EB618FA580B5CE2CEAC1CC1 /* CoastWatchComplications.appex */,
+				4A7D038782829BF65816CE54 /* CoastWidgets.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		B867BE0DFC6CD5123087C281 /* Watch */ = {
+			isa = PBXGroup;
+			children = (
+				FA05406F061C2A45B0A764CF /* Assets.xcassets */,
+				A77ABF7742894883F4EEA631 /* CoastWatch.entitlements */,
+				E34FBA54456D3FE2C48646DB /* CoastWatchApp.swift */,
+				CE7D192C8A45C3212E407F6A /* Info.plist */,
+				0144664F556AC786AEA4BE3D /* Instruments.swift */,
+				1953434FD9D1BF187EE52FBB /* PrivacyInfo.xcprivacy */,
+				5211F1718BE23B65DB58E68C /* RideWorkout.swift */,
+				3227093E56F3AE8DA2976B42 /* WatchReceiver.swift */,
+				A9A393A1A56BAC92DE739C78 /* WatchRideController.swift */,
+			);
+			path = Watch;
+			sourceTree = "<group>";
+		};
+		DACA2DCB23D7D66F32879C93 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				76FD6E1D65D420D9B1C8956A /* SwiftUI.framework */,
+				65286AB397BE2090F2FCF67D /* WidgetKit.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		EE2B9A8E5EAEF217C8161BEE /* UITests */ = {
+			isa = PBXGroup;
+			children = (
+				77D9642DEDBCA33BE84156AE /* CoastUITests.swift */,
+				EB9730E7549A61DB6524C67D /* ReviewScreens.swift */,
+				B14A6740599C42619F9BD1A7 /* TripGuideUITests.swift */,
+			);
+			path = UITests;
+			sourceTree = "<group>";
+		};
+		F9AF4C67AFD649DD3B265F36 /* Coast */ = {
+			isa = PBXGroup;
+			children = (
+				096702D2375F1091CBD4EC4B /* Accessories.swift */,
+				9C9ABEE64FF5D1A2B8D729BB /* Assets.xcassets */,
+				2D907B897C38D6462D5BC4B4 /* BeamsTransaction.swift */,
+				406B43EE00992CF65B44B736 /* BoardArtwork.swift */,
+				AA17E2EBC432A9D00916F0B1 /* BoardModel.swift */,
+				ACC07FBA5A553419B399E35B /* BoardPhoto.swift */,
+				5286DC1F7D77179D88F2B48D /* BoardSession.swift */,
+				DE7BBFB5F4CAB8702A59C5AC /* BoardStatus.swift */,
+				EDCD114129A118A246442B4A /* CalibrationCard.swift */,
+				96E63EB1BD48A7F0B37F2FE1 /* Coast.entitlements */,
+				4884B690510E436DF222710F /* CoastApp.swift */,
+				AABD3BEBB89374216C6D6CDF /* ConnectionDiagnostics.swift */,
+				38F1801DA534A4B36CFA9385 /* ConnectionPolicy.swift */,
+				43406D0B9C60615B94E17A52 /* ControllerView.swift */,
+				14CEFFEFDDFA5CB7D2D58314 /* Dashboard.swift */,
+				5420D2993FC4C5C72B261698 /* DashboardSettings.swift */,
+				5C5E3BE871010C53BDCBFDE6 /* DemoRide.swift */,
+				07CCFC60B014DC3819B13760 /* FinishedRideCard.swift */,
+				7EC0E382A7DB5035AE4BE517 /* Garage.swift */,
+				544D2D74B0D7BAE7B362161F /* GPSCalibration.swift */,
+				34617E3B67649CB603D4316F /* HeartRate.swift */,
+				1AECAEDAFC3C7A6680127E27 /* HeartRateInbox.swift */,
+				1621279E3D3C8B867A4CDF03 /* Info.plist */,
+				93320809CC9917ACAECB8547 /* LinkPhase.swift */,
+				113FF52B96E8091BB149D847 /* LiveSpeed.swift */,
+				4B98D5CB2E7BE145481A7801 /* Mileage.swift */,
+				A691F0D3ED50933D0C7D1E5C /* MileageView.swift */,
+				7C385DCDC47DF4924AE07DC1 /* ModeTransaction.swift */,
+				905DCA2B3BF7048B9D79D21D /* PairingGuide.swift */,
+				C97D03C7AC55A2A2C600EF89 /* PassiveCalibration.swift */,
+				EA6E6E248C197F11E5B7EC7A /* PlanEngine.swift */,
+				AAFA31D65511F5F817E35B39 /* PlanLive.swift */,
+				924925A8F853357B9EA937D6 /* PlanMap.swift */,
+				6FB1E3E51D950FD67EADFF53 /* PlanModel.swift */,
+				B29E61C2410C92512B53ECDF /* PlanParts.swift */,
+				7E69F5AF89B0A05F83728051 /* PlanRange.swift */,
+				E9B07506B0FF000083F10B39 /* PlanSample.swift */,
+				C8C6379000BCA314ED973B6F /* PlanStreets.swift */,
+				2666D69B7EF66C2F0B4812BE /* PlanTransit.swift */,
+				95F7989E10CF754926948BAC /* PlanView.swift */,
+				0A2795453DAC8F204ED2601A /* PlanWeather.swift */,
+				0D153F9E6993B4F3182D3136 /* PrivacyInfo.xcprivacy */,
+				9F2417778A2C1C986FD118CE /* Protocol.swift */,
+				F4B8AAF2BF2C5CC6F63A9217 /* RangeModel.swift */,
+				FDB926F2C923C01501A69843 /* RideActivity.swift */,
+				31F42DC393ECDD10E04503CA /* RideAttributes.swift */,
+				259288580A3E03269547B48D /* RideDetailView.swift */,
+				5418AE993B650D6FB17155AD /* RideEnergy.swift */,
+				1369CCEBD4FC34CC2642AABE /* RideEvents.swift */,
+				745AA8102B4C0D27BCCAB076 /* RideExtras.swift */,
+				62150C6FF16274B06C9C29B1 /* RideGPS.swift */,
+				9835DC606753AFF00F50A8B1 /* RideHeartRateAnalysis.swift */,
+				54CCE2CAAFEF1E3FCB629F57 /* RideHeartRateViews.swift */,
+				BDBE678378A0635B4AFAE4F4 /* RideInsightsViews.swift */,
+				B02D3489D3AD455BEF86E7CA /* RideList.swift */,
+				D52CB2B4118914C18B63779D /* RideLog.swift */,
+				820030C026039809CF1F9889 /* RideMap.swift */,
+				514D564496B30FE6EC32B919 /* RideModes.swift */,
+				BD4AB07C48E32BFF17AA9C07 /* Rides.swift */,
+				B885C283BEF9F4491B41C27C /* RideSummary.swift */,
+				0F53C91D53FFDDC456992945 /* RouteExport.swift */,
+				81497FC972D8BCEFC666142D /* RouteModel.swift */,
+				BC11FA7153B02A0DA919663D /* RouteRecorder.swift */,
+				B6FC55EC3D7F00F56DE3058E /* SetupMigration.swift */,
+				8A0C40F45C897DD16EF3535B /* Telemetry.swift */,
+				995B62B1E08FBDFDFAB905DE /* TripGuide.swift */,
+				DE866EBF1600FD8CD4DD6972 /* TripGuideView.swift */,
+				E3CAFF287C04D3B1C775F228 /* WatchComplication.swift */,
+				FC498A49CB84B962A0035946 /* WatchLaunch.swift */,
+				CC319520958E35C3CAF9D44D /* WatchLayout.swift */,
+				B42908D6808B6FE336C3E55E /* WatchPacket.swift */,
+				036EFD513FBC500E6C965F91 /* WatchRide.swift */,
+				490C8D4922CF2AFAC11849D4 /* WatchSender.swift */,
+				4C992A155658281C3A767763 /* WatchSettings.swift */,
+				714EF6E4D90B77C06A642730 /* WheelSettings.swift */,
+				1BB1617392E113300A13F25F /* WidgetBridge.swift */,
+				0B9CB1A7D788D9F8234F3F65 /* WidgetSnapshot.swift */,
+				FE702C0606C25563C127D3D9 /* PlanData */,
+			);
+			path = Coast;
+			sourceTree = "<group>";
+		};
+		FE702C0606C25563C127D3D9 /* PlanData */ = {
+			isa = PBXGroup;
+			children = (
+				71DC1EE653A1268F091E9E50 /* PlanBus.json */,
+				02B853A194AA5B6E34AA7391 /* PlanElevation.json */,
+				5A7908E95392F44E3502E785 /* PlanStreets.json */,
+				948A64F1C2983E0AEA70AE1B /* PlanSubway.json */,
+			);
+			path = PlanData;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		0641B96B2F26702ACC363FF8 /* CoastWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6E5797EBA8855B8C19956749 /* Build configuration list for PBXNativeTarget "CoastWidgets" */;
+			buildPhases = (
+				02CBEE5B8FA0A019B97F5335 /* Sources */,
+				D11F385849BDCF4FB0F7C2DF /* Resources */,
+				22274E6E334EC387B722DC7B /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CoastWidgets;
+			packageProductDependencies = (
+			);
+			productName = CoastWidgets;
+			productReference = 4A7D038782829BF65816CE54 /* CoastWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		9875D7A85161C31F27FCA18C /* CoastUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 3654B187BD7506726E1C6454 /* Build configuration list for PBXNativeTarget "CoastUITests" */;
+			buildPhases = (
+				D90F9FEF253E57626507DEE3 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A8219C05F05F35FC9C74C8AE /* PBXTargetDependency */,
+			);
+			name = CoastUITests;
+			packageProductDependencies = (
+			);
+			productName = CoastUITests;
+			productReference = 1696F4556C55EBA23F267851 /* CoastUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		C427245E03F27B4120BF8567 /* Coast */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D5310CBF50A48957C81B61E7 /* Build configuration list for PBXNativeTarget "Coast" */;
+			buildPhases = (
+				FE5C5ECD6028103CA0ECEBA1 /* Sources */,
+				34010FB8F0283F5CFE42D632 /* Resources */,
+				A62179FDD906B7A2E4443593 /* Embed Foundation Extensions */,
+				F5248AD064C1E67F126037DA /* Embed Watch Content */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				F88A8125642734C4639DEE20 /* PBXTargetDependency */,
+				67DC413CE5C225073130D3E2 /* PBXTargetDependency */,
+			);
+			name = Coast;
+			packageProductDependencies = (
+			);
+			productName = Coast;
+			productReference = 18AA02C775E5B764A9360A11 /* Coast.app */;
+			productType = "com.apple.product-type.application";
+		};
+		C69BA7708CBEAA124EF79623 /* CoastWatchComplications */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 31AFC2E867C726AA20B4833B /* Build configuration list for PBXNativeTarget "CoastWatchComplications" */;
+			buildPhases = (
+				C59764AFDE014C067A00EF94 /* Sources */,
+				FA62BCECAF0A6645ABA24F6F /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = CoastWatchComplications;
+			packageProductDependencies = (
+			);
+			productName = CoastWatchComplications;
+			productReference = 2EB618FA580B5CE2CEAC1CC1 /* CoastWatchComplications.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		F373F3F687F162F4BBEE8D5A /* CoastWatch */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F00BDE3B13AEA34B64BA2043 /* Build configuration list for PBXNativeTarget "CoastWatch" */;
+			buildPhases = (
+				DD1D03F5BA0DEB199DF45030 /* Sources */,
+				467E5E9154C97D38F7DB3F9F /* Resources */,
+				8DA6753681F29EFD5D5FDB15 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				254B7AC3A2186B87F8B6E8FA /* PBXTargetDependency */,
+			);
+			name = CoastWatch;
+			packageProductDependencies = (
+			);
+			productName = CoastWatch;
+			productReference = 4AA48FBA965A9D1A8C30D9E4 /* CoastWatch.app */;
+			productType = "com.apple.product-type.application";
+		};
+		F610DD05CDABCAC6648683D3 /* CoastTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = EC247355DF5D8D8CE5BE1B9C /* Build configuration list for PBXNativeTarget "CoastTests" */;
+			buildPhases = (
+				D4F883AFE8A3BC3022C9A21B /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				FE87C0D5500F8E88A4EF4AA3 /* PBXTargetDependency */,
+			);
+			name = CoastTests;
+			packageProductDependencies = (
+			);
+			productName = CoastTests;
+			productReference = 6ADD6B1A7636CACA71B85D14 /* CoastTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		1BF3A8548E14515333D43985 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					9875D7A85161C31F27FCA18C = {
+						TestTargetID = C427245E03F27B4120BF8567;
+					};
+				};
+			};
+			buildConfigurationList = EAB156E909F2F9D44B971F08 /* Build configuration list for PBXProject "Coast" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 94050C45674F7EAB22B2FE18;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A90B45218D796C2EAEBD9096 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				C427245E03F27B4120BF8567 /* Coast */,
+				F373F3F687F162F4BBEE8D5A /* CoastWatch */,
+				C69BA7708CBEAA124EF79623 /* CoastWatchComplications */,
+				0641B96B2F26702ACC363FF8 /* CoastWidgets */,
+				F610DD05CDABCAC6648683D3 /* CoastTests */,
+				9875D7A85161C31F27FCA18C /* CoastUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		34010FB8F0283F5CFE42D632 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EDE8589BBF5003623506857A /* Assets.xcassets in Resources */,
+				3E264A99AF99C69B0473DD20 /* PlanBus.json in Resources */,
+				13CBC5EB3BFB79C956A317DC /* PlanElevation.json in Resources */,
+				8AF4A7ED7494202F0804C26F /* PlanStreets.json in Resources */,
+				AAA8E4C2427DED8E41970CBB /* PlanSubway.json in Resources */,
+				E0312CA0FDA53BB43E12F9E4 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		467E5E9154C97D38F7DB3F9F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B113B13D80780DB236368F89 /* Assets.xcassets in Resources */,
+				EC008C6C39BB5E718D6A7C7A /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D11F385849BDCF4FB0F7C2DF /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C9CCB0F485A20634D0BA04B6 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FA62BCECAF0A6645ABA24F6F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DB235BF9B8D42A04FD13CAF1 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		02CBEE5B8FA0A019B97F5335 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7D8A7CF80F11604869B78273 /* BoardWidget.swift in Sources */,
+				CF0AD2334616ABFBE03591DE /* BoardWidgetViews.swift in Sources */,
+				AE49103909C630AD0D0A89F9 /* CoastWidgets.swift in Sources */,
+				962F97075B6373441E106850 /* RideActivityWidget.swift in Sources */,
+				1F3B309EF11AAC47AAF92BA3 /* RideAttributes.swift in Sources */,
+				50A9D9829E62AFBE27D8CBD8 /* WidgetSnapshot.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C59764AFDE014C067A00EF94 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FAC5C97FA2C1DBE2C7DF27CC /* CoastComplications.swift in Sources */,
+				EB7E525CB266927872CFD2DF /* WatchComplication.swift in Sources */,
+				E73AF509D23354CF79E2D943 /* WatchPacket.swift in Sources */,
+				4C8E795622F3431E3B58C2EE /* WatchSettings.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4F883AFE8A3BC3022C9A21B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D316A74C41D85EE8666F68D5 /* BeamsSettingsTests.swift in Sources */,
+				94F53CBC7DD8636C7DD03AC7 /* BoardArtworkTests.swift in Sources */,
+				8FD0CD1FAFA4B0ED178D978B /* BoardModelTests.swift in Sources */,
+				C90A20BDD175B594F11556A8 /* CoastTests.swift in Sources */,
+				EEDE656FDE7E544BA719C95A /* DiscoveryTests.swift in Sources */,
+				696DCE42064D92529B513CCF /* FeatureAuditTests.swift in Sources */,
+				4098937946437CC50AE94BBF /* GPSCalibrationTests.swift in Sources */,
+				743C619B95C30A1325D1166E /* HeartRateTests.swift in Sources */,
+				5595399F94E7E3E663F5387A /* IntegrationPolicyTests.swift in Sources */,
+				DAA60B65B9A6BF30687D6381 /* LinkFixesTests.swift in Sources */,
+				FF99ACBE84D36DB93D8C0732 /* LinkTests.swift in Sources */,
+				7F99DE9CB76A310CA81CDC78 /* ModeTests.swift in Sources */,
+				393B32F95459E735F8B74FEF /* PairingTests.swift in Sources */,
+				61D10878E4CD4E418E294536 /* PassiveCalibrationTests.swift in Sources */,
+				37E148696689273F218EF0CA /* PlanTests.swift in Sources */,
+				D7DEFDBE7FE653A0ED4E9E34 /* RangeSimulationTests.swift in Sources */,
+				C7C7102C6A879BE5BA66062D /* ReleaseSafetyTests.swift in Sources */,
+				A01E0032BA148DB6C5245962 /* RideBehaviorTests.swift in Sources */,
+				EAABEBB5EC6791192E9D4889 /* RideEnergyTests.swift in Sources */,
+				5ECDC5F3B9C342CD67D344B3 /* RoadQualityTests.swift in Sources */,
+				C8C8EE1CF77C192E5D781E0D /* RouteTests.swift in Sources */,
+				F768AEB4BA76B827721878D4 /* SpeedDisplayTests.swift in Sources */,
+				5338B9DB2331E588D6FFCDBA /* TripGuideTests.swift in Sources */,
+				FA5FFB858494CBB94366F161 /* UIFixesTests.swift in Sources */,
+				091ADC1D5EDECC390D02D2DB /* WatchTests.swift in Sources */,
+				2DF0991416F6198040A0C660 /* WidgetTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D90F9FEF253E57626507DEE3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A4825F1F8DDAEB4EA956A824 /* CoastUITests.swift in Sources */,
+				6251DE371BA6A17ED86A3170 /* ReviewScreens.swift in Sources */,
+				F722FA327843A892698FD33F /* TripGuideUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		DD1D03F5BA0DEB199DF45030 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8108D1022138CC5C578FC9F3 /* CoastWatchApp.swift in Sources */,
+				A34F0FCACAD6CE6FD745F436 /* HeartRate.swift in Sources */,
+				8B205A8567CA95DF369C934B /* Instruments.swift in Sources */,
+				51CB89BF2B1C3B15AE8D2C7B /* RideWorkout.swift in Sources */,
+				AE17E06153D6239608CE2B28 /* WatchComplication.swift in Sources */,
+				FB855006156686BE65436505 /* WatchLaunch.swift in Sources */,
+				1E1F2641E629031BB051BEB2 /* WatchLayout.swift in Sources */,
+				DC2870E88EE207503F784BC6 /* WatchPacket.swift in Sources */,
+				63281F1A2772C0A6DCE23B41 /* WatchReceiver.swift in Sources */,
+				50A60A274F7EE295ABA094E9 /* WatchRide.swift in Sources */,
+				648138C8C314E839FBD3AF6D /* WatchRideController.swift in Sources */,
+				034F462705342A58F0FC7D66 /* WatchSettings.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FE5C5ECD6028103CA0ECEBA1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				53A7B7AB34F081DA636358D2 /* Accessories.swift in Sources */,
+				DAC887112D9B996953725CDD /* BeamsTransaction.swift in Sources */,
+				59611681155C2F327E84636F /* BoardAdvertisement.swift in Sources */,
+				138C997ED0B7D5E37EDCE969 /* BoardArtwork.swift in Sources */,
+				4860EC24BC0E6225874A795A /* BoardModel.swift in Sources */,
+				754A06609E9CC44778C779CE /* BoardPhoto.swift in Sources */,
+				9F54F7D9BF5CF83CE84EB9C4 /* BoardSession.swift in Sources */,
+				499CA73C60FE2DB7AE92BDF2 /* BoardStatus.swift in Sources */,
+				DC521E840E250E3DB2E5781A /* CalibrationCard.swift in Sources */,
+				F051865028E9342BEA998E26 /* CoastApp.swift in Sources */,
+				22D6A8D0C71A374A3C0A65C0 /* ConnectionDiagnostics.swift in Sources */,
+				56CB954419823DBB83E37D37 /* ConnectionPolicy.swift in Sources */,
+				8F129EBAD0531D294B22B345 /* ControllerView.swift in Sources */,
+				42AC73864E8A3A1BDD70EE59 /* Dashboard.swift in Sources */,
+				FF142CBFB3D6A15E6750317F /* DashboardSettings.swift in Sources */,
+				339CFA6CC9F78A7AE18B14F0 /* DemoRide.swift in Sources */,
+				EDA26AE98A2D6DC9C17CCF1B /* FinishedRideCard.swift in Sources */,
+				7230BB2CDF4F83A11FDDDC2E /* GPSCalibration.swift in Sources */,
+				0E20BFD06D60AD3EF151424B /* Garage.swift in Sources */,
+				2B6E799DC5761EC6847EFC31 /* HeartRate.swift in Sources */,
+				001CC739728DE91BE6F6C0CF /* HeartRateInbox.swift in Sources */,
+				31C890E5832A4F40CF80356D /* LinkPhase.swift in Sources */,
+				2E154C30592A5921E5915B28 /* LiveSpeed.swift in Sources */,
+				499B16CAEE6C9E967D7F6884 /* Mileage.swift in Sources */,
+				90BC785D61C73CDA358B7B0B /* MileageView.swift in Sources */,
+				E2F06C7DD822EA5B645A45CF /* ModeTransaction.swift in Sources */,
+				26B7655046C961CDA0650CC2 /* PairingGuide.swift in Sources */,
+				953485D0B02EE27CB82A9431 /* PassiveCalibration.swift in Sources */,
+				58C4D2713D18C98E63E53637 /* PlanEngine.swift in Sources */,
+				8B3EF8E56AF80324AE6942A5 /* PlanLive.swift in Sources */,
+				8E05B9697D5EB2311E8A2B42 /* PlanMap.swift in Sources */,
+				85BA1153AE75EA203FAEFA10 /* PlanModel.swift in Sources */,
+				AFA7465F9E1A79B9E821C573 /* PlanParts.swift in Sources */,
+				AB21DCAB65720015A567BB57 /* PlanRange.swift in Sources */,
+				795778D822B4EC3AD6553A85 /* PlanSample.swift in Sources */,
+				F480416CE553E94CCDFFEE46 /* PlanStreets.swift in Sources */,
+				FACAD3DA88E2B947C66092A9 /* PlanTransit.swift in Sources */,
+				4A1363D9B171EF2170084B11 /* PlanView.swift in Sources */,
+				0B2B221465679B0C5BFAFC0A /* PlanWeather.swift in Sources */,
+				0F89405577074A9663F9C1FC /* Protocol.swift in Sources */,
+				D3B876629B062FDD3AA6DAEB /* RangeModel.swift in Sources */,
+				943AF40731F7221EA9E83800 /* RideActivity.swift in Sources */,
+				78444BF359F875654FF67041 /* RideAttributes.swift in Sources */,
+				D944DCDE5F5F748FDA2A5728 /* RideDetailView.swift in Sources */,
+				A5C06D70219ABF4ACE07781D /* RideEnergy.swift in Sources */,
+				E43B2ACD433923E44CB22497 /* RideEvents.swift in Sources */,
+				7264486C864BC021EE618EEF /* RideExtras.swift in Sources */,
+				0A5DA81D8B6FAB70B7A2FB2C /* RideGPS.swift in Sources */,
+				5B35808724243967938464ED /* RideHeartRateAnalysis.swift in Sources */,
+				4D50E6B97F585DF0D8C1E282 /* RideHeartRateViews.swift in Sources */,
+				CFF31709878284FBD296327E /* RideInsightsViews.swift in Sources */,
+				70FCACC38EF027E46E2370C7 /* RideList.swift in Sources */,
+				A9AA0256375986108B89B582 /* RideLog.swift in Sources */,
+				58AC40EC17C613748D2D03AF /* RideMap.swift in Sources */,
+				7F1DD15B20EB692580C7D0BA /* RideModes.swift in Sources */,
+				B07BA802C490635DA2A1EA9E /* RideSummary.swift in Sources */,
+				983C64B9E60E0BB533193F8A /* Rides.swift in Sources */,
+				2D586BD2FCB07F4A0B6732D1 /* RouteExport.swift in Sources */,
+				157C1EBB1E01E3CD25628BED /* RouteModel.swift in Sources */,
+				9431235E9485783549095E37 /* RouteRecorder.swift in Sources */,
+				22405086C830AEF987CCBF08 /* SetupMigration.swift in Sources */,
+				D66070D9BA4140D976C0FC27 /* Telemetry.swift in Sources */,
+				188C7051A3B22A392FF23FF8 /* TripGuide.swift in Sources */,
+				5B5D097B9E32F0DA764CC5FB /* TripGuideView.swift in Sources */,
+				C19F8BAB8604A12CA738BAD8 /* WatchComplication.swift in Sources */,
+				F7D345F4772F78161A4D1505 /* WatchLaunch.swift in Sources */,
+				8E8B5CD8A54A3E85E34EB67C /* WatchLayout.swift in Sources */,
+				C26FAE059BA400ECAC1700A2 /* WatchPacket.swift in Sources */,
+				FE8AEE9F74A469F956D99F81 /* WatchRide.swift in Sources */,
+				B70B5D65B316748EF9256223 /* WatchSender.swift in Sources */,
+				8CC9700D610CE94311142C4D /* WatchSettings.swift in Sources */,
+				3785F0C77ED2639B13C925AD /* WheelSettings.swift in Sources */,
+				8ADCEFF2F54FA96B38EE0BCC /* WidgetBridge.swift in Sources */,
+				6891CBDA84AF3EB49CB51821 /* WidgetSnapshot.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		254B7AC3A2186B87F8B6E8FA /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C69BA7708CBEAA124EF79623 /* CoastWatchComplications */;
+			targetProxy = EE52CC02407C07667F6D8826 /* PBXContainerItemProxy */;
+		};
+		67DC413CE5C225073130D3E2 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 0641B96B2F26702ACC363FF8 /* CoastWidgets */;
+			targetProxy = 2814582E658ED019EEC175C2 /* PBXContainerItemProxy */;
+		};
+		A8219C05F05F35FC9C74C8AE /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C427245E03F27B4120BF8567 /* Coast */;
+			targetProxy = 4804B1F8321F0F898CEBEFE5 /* PBXContainerItemProxy */;
+		};
+		F88A8125642734C4639DEE20 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F373F3F687F162F4BBEE8D5A /* CoastWatch */;
+			targetProxy = 1FE84F74CB000AEBC6170CFE /* PBXContainerItemProxy */;
+		};
+		FE87C0D5500F8E88A4EF4AA3 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C427245E03F27B4120BF8567 /* Coast */;
+			targetProxy = 60C4C297F1F58A08C9468508 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		1A6CB14F4B35B84FCA243BD3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 18;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.6.5;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+		1FAF9E8D218798D77A79A72F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = Coast;
+			};
+			name = Release;
+		};
+		20FB73BA6DE1976B60199F7B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Watch/CoastWatch.entitlements;
+				INFOPLIST_FILE = Watch/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast.watchkitapp;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+			};
+			name = Debug;
+		};
+		22EB44EA64A8B94BBDC76EAF /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Coast.app/Coast";
+			};
+			name = Debug;
+		};
+		2366885FA1DF7FF2E76F4B39 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Coast.app/Coast";
+			};
+			name = Release;
+		};
+		45F08587695C3E90A3E1004B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
+				CODE_SIGN_ENTITLEMENTS = Widgets/CoastWidgets.entitlements;
+				INFOPLIST_FILE = Widgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		695B37F2A78E5AB8BADB83AF /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = WatchComplications/CoastComplications.entitlements;
+				INFOPLIST_FILE = WatchComplications/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast.watchkitapp.complications;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+			};
+			name = Debug;
+		};
+		970733E7A54166DFB62929B0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 18;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.6.5;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		B1EF9CE27F3D8778275E820C /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast.uitests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = Coast;
+			};
+			name = Debug;
+		};
+		BB2B427D6E36060F93E6B5B5 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Coast/Coast.entitlements;
+				INFOPLIST_FILE = Coast/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		DDB14188F8464EAFE9A88D2B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Watch/CoastWatch.entitlements;
+				INFOPLIST_FILE = Watch/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast.watchkitapp;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+			};
+			name = Release;
+		};
+		E2D988608460017DD85CE6B2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Coast/Coast.entitlements;
+				INFOPLIST_FILE = Coast/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		ED82004AEC9AB6B07839E23D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = WatchComplications/CoastComplications.entitlements;
+				INFOPLIST_FILE = WatchComplications/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast.watchkitapp.complications;
+				SDKROOT = watchos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+			};
+			name = Release;
+		};
+		FE146472DDBEEF3F4B34DA6E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
+				CODE_SIGN_ENTITLEMENTS = Widgets/CoastWidgets.entitlements;
+				INFOPLIST_FILE = Widgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = org.example.coast.widgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		31AFC2E867C726AA20B4833B /* Build configuration list for PBXNativeTarget "CoastWatchComplications" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				695B37F2A78E5AB8BADB83AF /* Debug */,
+				ED82004AEC9AB6B07839E23D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		3654B187BD7506726E1C6454 /* Build configuration list for PBXNativeTarget "CoastUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B1EF9CE27F3D8778275E820C /* Debug */,
+				1FAF9E8D218798D77A79A72F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		6E5797EBA8855B8C19956749 /* Build configuration list for PBXNativeTarget "CoastWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				45F08587695C3E90A3E1004B /* Debug */,
+				FE146472DDBEEF3F4B34DA6E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D5310CBF50A48957C81B61E7 /* Build configuration list for PBXNativeTarget "Coast" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E2D988608460017DD85CE6B2 /* Debug */,
+				BB2B427D6E36060F93E6B5B5 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		EAB156E909F2F9D44B971F08 /* Build configuration list for PBXProject "Coast" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				970733E7A54166DFB62929B0 /* Debug */,
+				1A6CB14F4B35B84FCA243BD3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		EC247355DF5D8D8CE5BE1B9C /* Build configuration list for PBXNativeTarget "CoastTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				22EB44EA64A8B94BBDC76EAF /* Debug */,
+				2366885FA1DF7FF2E76F4B39 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F00BDE3B13AEA34B64BA2043 /* Build configuration list for PBXNativeTarget "CoastWatch" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				20FB73BA6DE1976B60199F7B /* Debug */,
+				DDB14188F8464EAFE9A88D2B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 1BF3A8548E14515333D43985 /* Project object */;
+}

@@ -1,0 +1,520 @@
+import XCTest
+@testable import Coast
+
+final class WatchTests: XCTestCase {
+    private func packet(at time: Date, connected: Bool = true, rideStart: Date? = nil,
+                        readings: [WatchMetric: WatchReading]? = nil,
+                        dashboard: WatchDashboard = WatchDashboard()) -> WatchPacket {
+        let values = readings ?? [
+            .speed: WatchReading(value: "12.0", unit: "mph", validUntil: time.addingTimeInterval(3)),
+            .battery: WatchReading(value: "82", unit: "%", validUntil: time.addingTimeInterval(35)),
+            .range: WatchReading(value: "6.8", unit: "mi", validUntil: time.addingTimeInterval(35)),
+            .odometer: WatchReading(value: "327.4", unit: "mi", validUntil: time.addingTimeInterval(10)),
+        ]
+        return WatchPacket(sentAt: time, connected: connected, recording: connected && rideStart != nil,
+                           dashboard: dashboard, setup: "80 mm · 68T", readings: connected ? values : [:],
+                           rideStart: rideStart)
+    }
+
+    // MARK: Commands
+
+    func testCommandRoundTripAndRejectsStaleFutureOrForeignData() throws {
+        let now = Date.now
+        for kind in [WatchCommandKind.startRide, .endRide] {
+            let command = WatchCommand(kind: kind, issuedAt: now)
+            XCTAssertEqual(WatchCommand.decode(try command.encoded(), now: now.addingTimeInterval(2)), command)
+        }
+        let old = try WatchCommand(kind: .startRide, issuedAt: now.addingTimeInterval(-31)).encoded()
+        XCTAssertNil(WatchCommand.decode(old, now: now))
+        let future = try WatchCommand(kind: .startRide, issuedAt: now.addingTimeInterval(31)).encoded()
+        XCTAssertNil(WatchCommand.decode(future, now: now))
+        XCTAssertNil(WatchCommand.decode(WatchPacket.refresh, now: now))
+        XCTAssertNil(WatchCommand.decode(Data("coast.command:{\"kind\":\"lights\",\"issuedAt\":0}".utf8), now: now))
+        let body = try JSONEncoder().encode(WatchCommand(kind: .startRide, issuedAt: now))
+        XCTAssertNil(WatchCommand.decode(body, now: now), "A command needs its prefix")
+        XCTAssertNil(WatchCommand.decode(WatchCommand.prefix + Data(repeating: 32, count: 400), now: now))
+    }
+
+    func testRideNoticeRoundTripsAndOlderPacketsStillDecode() throws {
+        let now = Date.now
+        var failed = packet(at: now, connected: false)
+        failed.rideNotice = "No ride. Board didn’t answer"
+        let data = try JSONEncoder().encode(failed)
+        XCTAssertEqual(try JSONDecoder().decode(WatchPacket.self, from: data), failed)
+        XCTAssertTrue(failed.stateChanged(since: packet(at: now, connected: false)),
+                      "A failed start must reach the Watch even when nothing else changed")
+        // An iPhone that hasn't updated yet sends no notice.
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object["rideNotice"] = nil
+        let older = try JSONSerialization.data(withJSONObject: object)
+        XCTAssertNil(try JSONDecoder().decode(WatchPacket.self, from: older).rideNotice)
+        XCTAssertEqual(WatchCommandReply.cancelled.outcome, .idle)
+    }
+
+    func testReplyDecodingIsBoundedAndRoundTrips() throws {
+        let reply = WatchCommandReply.refused("Connect board on iPhone")
+        XCTAssertEqual(WatchCommandReply.decode(try JSONEncoder().encode(reply)), reply)
+        XCTAssertNil(WatchCommandReply.decode(Data()))
+        XCTAssertNil(WatchCommandReply.decode(Data(repeating: 1, count: 2000)))
+    }
+
+    func testCommandPolicyNeverStartsWithoutAReadyBoard() {
+        func decide(_ kind: WatchCommandKind, _ context: WatchRideContext) -> WatchCommandDecision {
+            WatchCommandPolicy.decide(kind, context: context)
+        }
+        XCTAssertEqual(decide(.startRide, WatchRideContext()), .reply(.refused("Connect board on iPhone")))
+        XCTAssertEqual(decide(.startRide, WatchRideContext(reconnectable: true)), .connectAndStart)
+        XCTAssertEqual(decide(.startRide, WatchRideContext(live: true)), .requestStart)
+        XCTAssertEqual(decide(.startRide, WatchRideContext(live: true, recording: true)), .reply(.recording))
+        XCTAssertEqual(decide(.startRide, WatchRideContext(live: true, busy: true)),
+                       .reply(.refused("iPhone is busy. Try again.")))
+        XCTAssertEqual(decide(.startRide, WatchRideContext(busy: true, reconnectable: true)),
+                       .reply(.refused("iPhone is busy. Try again.")))
+        XCTAssertEqual(decide(.endRide, WatchRideContext(live: true)), .reply(.idle))
+        XCTAssertEqual(decide(.endRide, WatchRideContext(live: true, recording: true)), .requestFinish)
+        XCTAssertEqual(decide(.endRide, WatchRideContext(recording: true)), .requestFinish,
+                       "A ride can be finished while the board link is down")
+        XCTAssertEqual(decide(.endRide, WatchRideContext(live: true, recording: true, busy: true)), .reply(.finishing))
+        for kind in [WatchCommandKind.startRide, .endRide] {
+            XCTAssertEqual(decide(kind, WatchRideContext(demo: true, live: true, recording: true, reconnectable: true)),
+                           .reply(.refused("Demo mode on iPhone")))
+        }
+    }
+
+    // MARK: Ride link
+
+    func testWatchJoinsPhoneRideOnlyWhenEnabledRecentAndInForeground() {
+        let now = Date.now
+        var settings = WatchDashboard()
+        let ride = now.addingTimeInterval(-20)
+        var link = WatchRideLink()
+        XCTAssertEqual(link.observe(packet(at: now, rideStart: ride), at: now, workoutRunning: false, foreground: true),
+                       .none, "Auto-start is off by default")
+        settings.startsWithPhoneRide = true
+        let enabled = packet(at: now, rideStart: ride, dashboard: settings)
+        XCTAssertEqual(link.observe(enabled, at: now, workoutRunning: false, foreground: false), .none)
+        XCTAssertEqual(link.observe(enabled, at: now.addingTimeInterval(9), workoutRunning: false, foreground: true),
+                       .none, "Cached packets never start a workout")
+        let old = packet(at: now, rideStart: now.addingTimeInterval(-700), dashboard: settings)
+        XCTAssertEqual(link.observe(old, at: now, workoutRunning: false, foreground: true), .none)
+        XCTAssertEqual(link.observe(enabled, at: now, workoutRunning: false, foreground: true), .startWorkout)
+        XCTAssertEqual(link.observe(enabled, at: now, workoutRunning: false, foreground: true), .none,
+                       "The same ride is joined once")
+    }
+
+    func testEndingOnEitherDeviceEndsBothButNotAWatchOnlyRide() {
+        let now = Date.now
+        let ride = now.addingTimeInterval(-60)
+        var link = WatchRideLink()
+        XCTAssertEqual(link.observe(packet(at: now), at: now, workoutRunning: true, foreground: true), .none,
+                       "A watch-only ride keeps going when the phone has no ride")
+        XCTAssertEqual(link.observe(packet(at: now, rideStart: ride), at: now, workoutRunning: true, foreground: false), .none)
+        XCTAssertEqual(link.linkedRide, ride)
+        let stale = packet(at: now.addingTimeInterval(-20))
+        XCTAssertEqual(link.observe(stale, at: now, workoutRunning: true, foreground: false), .none)
+        let offline = packet(at: now, connected: false, rideStart: ride)
+        XCTAssertEqual(link.observe(offline, at: now, workoutRunning: true, foreground: false), .none,
+                       "A board link drop is not the end of the phone ride")
+        XCTAssertEqual(link.observe(packet(at: now.addingTimeInterval(1)), at: now.addingTimeInterval(1),
+                                    workoutRunning: true, foreground: false), .endWorkout)
+        XCTAssertNil(link.linkedRide)
+
+        var late = WatchRideLink()
+        XCTAssertEqual(late.observe(packet(at: now, rideStart: ride), at: now, workoutRunning: true, foreground: false), .none)
+        XCTAssertEqual(late.observe(packet(at: now.addingTimeInterval(1)), at: now.addingTimeInterval(90),
+                                    workoutRunning: true, foreground: false), .endWorkout,
+                       "A ride-ended packet sent after the link ends the workout even when delivered late")
+        var unlinked = WatchRideLink()
+        XCTAssertEqual(unlinked.observe(packet(at: now.addingTimeInterval(1)), at: now.addingTimeInterval(90),
+                                        workoutRunning: true, foreground: false), .none)
+
+        var settings = WatchDashboard()
+        settings.startsWithPhoneRide = true
+        var ended = WatchRideLink()
+        ended.workoutEnded(phoneRide: ride)
+        XCTAssertEqual(ended.observe(packet(at: now, rideStart: ride, dashboard: settings), at: now,
+                                     workoutRunning: false, foreground: true), .none,
+                       "A ride the rider ended on the watch is not rejoined")
+    }
+
+    func testPhoneLaunchesWatchWorkoutOncePerPhoneStartedRide() {
+        let now = Date.now
+        var auto = WatchAutoStart()
+        XCTAssertFalse(auto.observe(rideStart: nil, enabled: true, at: now))
+        XCTAssertFalse(auto.observe(rideStart: now, enabled: false, at: now))
+        XCTAssertFalse(auto.observe(rideStart: now, enabled: true, at: now), "Already seen while disabled")
+        let second = now.addingTimeInterval(600)
+        XCTAssertTrue(auto.observe(rideStart: second, enabled: true, at: second))
+        XCTAssertFalse(auto.observe(rideStart: second, enabled: true, at: second))
+        let third = now.addingTimeInterval(1200)
+        auto.watchRequestedStart(at: third)
+        XCTAssertFalse(auto.observe(rideStart: third, enabled: true, at: third.addingTimeInterval(4)),
+                       "The watch already runs a workout for its own ride")
+        let fourth = now.addingTimeInterval(1800)
+        XCTAssertTrue(auto.observe(rideStart: fourth, enabled: true, at: fourth))
+    }
+
+    // MARK: Settings
+
+    func testOlderDashboardDecodesWithDefaultsAndResetStaysEqual() throws {
+        let saved = Data("""
+        {"main":"battery","left":"speed","right":"trip","accent":"mint","showIcons":false,
+         "showSetup":true,"firstPage":"gps","rightIcon":"star.fill"}
+        """.utf8)
+        var layout = try JSONDecoder().decode(WatchDashboard.self, from: saved)
+        XCTAssertEqual(layout.main, .battery)
+        XCTAssertEqual(layout.openingPage, .gps)
+        XCTAssertEqual(layout.pages, WatchDashboard.defaultPages)
+        XCTAssertFalse(layout.startsWithPhoneRide)
+        XCTAssertTrue(layout.savesToHealth)
+        XCTAssertTrue(layout.showsHeartRate)
+        XCTAssertEqual(layout.complication, .battery)
+        layout.startsWithPhoneRide = true
+        layout.savesToHealth = false
+        layout.showsHeartRate = false
+        layout.complication = .range
+        layout.pages = [.dashboard, .ride]
+        let round = try JSONDecoder().decode(WatchDashboard.self, from: JSONEncoder().encode(layout))
+        XCTAssertEqual(round, layout)
+
+        var reset = WatchDashboard()
+        reset.startsWithPhoneRide = true
+        reset.startsWithPhoneRide = false
+        reset.savesToHealth = false
+        reset.savesToHealth = true
+        reset.complication = .odometer
+        reset.complication = .battery
+        reset.pages = [.board]
+        reset.pages = WatchDashboard.defaultPages
+        XCTAssertEqual(reset, WatchDashboard())
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(reset), as: UTF8.self).contains("pageOrder"))
+    }
+
+    /// An older Watch app's schema. Its WatchPage has no Ride case and
+    /// its receiver drops a packet that fails to decode.
+    private struct OlderDashboard: Decodable {
+        enum Page: String, Decodable { case board, gps, dashboard }
+        var firstPage: Page?
+        var main: WatchMetric
+        var left: WatchMetric
+        var right: WatchMetric
+        var mainIcon: String?
+        var leftIcon: String?
+        var rightIcon: String?
+        var accent: WatchAccent
+        var showIcons: Bool
+        var showSetup: Bool
+    }
+
+    private struct OlderPacket: Decodable {
+        let sentAt: Date
+        let connected: Bool
+        let recording: Bool
+        let dashboard: OlderDashboard
+        let setup: String
+        let readings: [WatchMetric: WatchReading]
+        var gpsSpeed: WatchReading?
+        var gpsAccuracy: String?
+        var gpsHint: String?
+    }
+
+    func testRideOpeningPageStillDecodesOnAnOlderWatch() throws {
+        let now = Date.now
+        for page in WatchPage.allCases {
+            var layout = WatchDashboard()
+            layout.openingPage = page
+            let data = try JSONEncoder().encode(packet(at: now, dashboard: layout))
+            let old = try JSONDecoder().decode(OlderPacket.self, from: data)
+            XCTAssertEqual(old.dashboard.firstPage?.rawValue, page == .ride || page == .board ? nil : page.rawValue)
+            XCTAssertEqual(old.readings[.battery]?.value, "82", "The old Watch keeps its readings")
+            let current = try JSONDecoder().decode(WatchPacket.self, from: data)
+            XCTAssertEqual(current.dashboard.openingPage, page)
+            XCTAssertEqual(current.dashboard, layout)
+        }
+        // A dashboard saved by an earlier version kept Ride in the old key. It still opens on
+        // Ride, and is written back in the form older Watches accept.
+        let early = Data(#"{"main":"speed","left":"battery","right":"odometer","accent":"orange","showIcons":true,"showSetup":true,"firstPage":"ride"}"#.utf8)
+        let migrated = try JSONDecoder().decode(WatchDashboard.self, from: early)
+        XCTAssertEqual(migrated.openingPage, .ride)
+        let rewritten = try JSONEncoder().encode(migrated)
+        XCTAssertNil(try JSONDecoder().decode(OlderDashboard.self, from: rewritten).firstPage)
+        XCTAssertEqual(try JSONDecoder().decode(WatchDashboard.self, from: rewritten).openingPage, .ride)
+    }
+
+    func testPagesKeepRideControlsAndOpenToAVisiblePage() {
+        var layout = WatchDashboard()
+        layout.pages = [.gps, .gps, .board]
+        XCTAssertEqual(layout.pages, [.gps, .board, .ride])
+        layout.pages = []
+        XCTAssertEqual(layout.pages, WatchDashboard.defaultPages)
+        layout.pages = [.dashboard]
+        XCTAssertEqual(layout.pages, [.dashboard, .ride])
+        XCTAssertEqual(layout.startPage, .dashboard, "Board is hidden, so open to the first reading page")
+        layout.openingPage = .ride
+        XCTAssertEqual(layout.startPage, .ride)
+        layout.pages = [.ride]
+        layout.openingPage = .gps
+        XCTAssertEqual(layout.startPage, .ride)
+    }
+
+    func testPreferencesCarryWatchSettingsAcrossSaves() throws {
+        var prefs = Preferences()
+        prefs.watchLayout.startsWithPhoneRide = true
+        prefs.watchLayout.pages = [.board, .ride, .dashboard]
+        prefs.watchLayout.complication = .odometer
+        let saved = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs))
+        XCTAssertEqual(saved.watchLayout, prefs.watchLayout)
+        XCTAssertTrue(saved.valid)
+    }
+
+    // MARK: Packets and persistence
+
+    func testOlderPacketsDecodeAndStaleSpeedNeverShows() throws {
+        let now = Date.now
+        let current = packet(at: now, rideStart: now.addingTimeInterval(-30))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(current)) as? [String: Any])
+        json["rideStart"] = nil
+        let legacy = try JSONDecoder().decode(WatchPacket.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(legacy.rideStart)
+
+        XCTAssertEqual(current.reading(.speed, at: now).value, "12.0")
+        XCTAssertEqual(current.reading(.speed, at: now.addingTimeInterval(3)), .missing)
+        XCTAssertNil(current.lastKnown(.speed), "Speed is never shown as last known")
+        XCTAssertNil(current.lastKnown(.ride))
+        XCTAssertEqual(current.lastKnown(.battery)?.value, "82")
+        XCTAssertEqual(current.lastKnown(.odometer)?.value, "327.4")
+        XCTAssertNil(packet(at: now, connected: false).lastKnown(.battery))
+        XCTAssertTrue(current.isRecent(at: now.addingTimeInterval(7)))
+        XCTAssertFalse(current.isRecent(at: now.addingTimeInterval(8)))
+        XCTAssertFalse(current.isRecent(at: now.addingTimeInterval(-6)))
+    }
+
+    func testWatchStoreRestoresLastPacketsAndThrottlesLiveWrites() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now = Date.now
+        var store = WatchPacketStore(defaults: defaults)
+        XCTAssertNil(store.load().latest)
+        let first = packet(at: now)
+        store.save(first, readings: first, at: now)
+        let second = packet(at: now.addingTimeInterval(1))
+        XCTAssertFalse(store.needsSave(second, at: now.addingTimeInterval(1)))
+        store.save(second, readings: second, at: now.addingTimeInterval(1))
+        XCTAssertEqual(WatchPacketStore(defaults: defaults).load().latest, first)
+        let offline = packet(at: now.addingTimeInterval(2), connected: false)
+        XCTAssertTrue(store.needsSave(offline, at: now.addingTimeInterval(2)), "State changes save at once")
+        store.save(offline, readings: second, at: now.addingTimeInterval(2))
+        let restored = WatchPacketStore(defaults: defaults).load()
+        XCTAssertEqual(restored.latest, offline)
+        XCTAssertEqual(restored.readings, second)
+        XCTAssertEqual(restored.latest?.reading(.speed, at: .now), .missing)
+        XCTAssertTrue(store.needsSave(offline, at: now.addingTimeInterval(17)))
+
+        defaults.set(Data("not json".utf8), forKey: WatchPacketStore.latestKey)
+        XCTAssertNil(WatchPacketStore(defaults: defaults).load().latest)
+        defaults.set(try JSONEncoder().encode(offline), forKey: WatchPacketStore.readingsKey)
+        XCTAssertNil(WatchPacketStore(defaults: defaults).load().readings, "Readings need a connected packet")
+    }
+
+    // MARK: Complications
+
+    func testComplicationSummaryComesFromLastConnectedReadings() throws {
+        let now = Date.now
+        var settings = WatchDashboard()
+        settings.accent = .blue
+        settings.complication = .range
+        let summary = try XCTUnwrap(WatchComplication(readings: packet(at: now, rideStart: now), settings: settings))
+        XCTAssertEqual(summary.battery, 82)
+        XCTAssertEqual(summary.range, "6.8")
+        XCTAssertEqual(summary.odometer, "327.4")
+        XCTAssertEqual(summary.unit, "mi")
+        XCTAssertEqual(summary.asOf, now)
+        XCTAssertTrue(summary.riding)
+        XCTAssertEqual(summary.focus, .range)
+        XCTAssertEqual(summary.accent, .blue)
+        XCTAssertFalse(summary.isStale(at: now.addingTimeInterval(29 * 60)))
+        XCTAssertTrue(summary.isStale(at: now.addingTimeInterval(30 * 60)))
+        XCTAssertNil(WatchComplication(readings: packet(at: now, connected: false), settings: settings))
+        XCTAssertNil(WatchComplication(readings: packet(at: now, readings: [:]), settings: settings))
+        XCTAssertNil(WatchComplication(readings: nil, settings: settings))
+        XCTAssertEqual(WatchComplication(battery: 140, range: nil, odometer: nil, unit: "", asOf: now, riding: false,
+                                         accent: .orange, focus: .battery).battery, 100)
+
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        summary.save(to: defaults)
+        XCTAssertEqual(WatchComplication.load(from: defaults), summary)
+        XCTAssertNil(WatchComplication.load(from: nil))
+    }
+
+    func testComplicationReloadsStayWithinWidgetBudget() {
+        let now = Date.now
+        func summary(_ battery: Int, riding: Bool = false, focus: WatchComplicationFocus = .battery,
+                     at time: Date) -> WatchComplication {
+            WatchComplication(battery: battery, range: "6.8", odometer: "327.4", unit: "mi", asOf: time,
+                              riding: riding, accent: .orange, focus: focus)
+        }
+        var policy = ComplicationReloadPolicy()
+        XCTAssertTrue(policy.shouldReload(summary(82, at: now), at: now, foreground: false))
+        XCTAssertFalse(policy.shouldReload(summary(82, at: now.addingTimeInterval(5)), at: now.addingTimeInterval(5),
+                                           foreground: false), "Only the time changed")
+        XCTAssertFalse(policy.shouldReload(summary(81, at: now.addingTimeInterval(60)), at: now.addingTimeInterval(60),
+                                           foreground: false))
+        XCTAssertTrue(policy.shouldReload(summary(77, at: now.addingTimeInterval(90)), at: now.addingTimeInterval(90),
+                                          foreground: false), "A five point drop reloads")
+        XCTAssertTrue(policy.shouldReload(summary(77, riding: true, at: now.addingTimeInterval(91)),
+                                          at: now.addingTimeInterval(91), foreground: false))
+        XCTAssertFalse(policy.shouldReload(summary(76, riding: true, at: now.addingTimeInterval(120)),
+                                           at: now.addingTimeInterval(120), foreground: true))
+        XCTAssertTrue(policy.shouldReload(summary(76, riding: true, at: now.addingTimeInterval(160)),
+                                          at: now.addingTimeInterval(160), foreground: true))
+        XCTAssertTrue(policy.shouldReload(summary(76, riding: true, focus: .range, at: now.addingTimeInterval(161)),
+                                          at: now.addingTimeInterval(161), foreground: false))
+
+        // A two hour ride losing one point every two minutes reloads at most every 20 minutes
+        // or each five points: far below WidgetKit's 40 to 70 daily refreshes.
+        var ride = ComplicationReloadPolicy()
+        var reloads = 0
+        for minute in stride(from: 0, through: 120, by: 2) {
+            let time = now.addingTimeInterval(Double(minute) * 60)
+            if ride.shouldReload(summary(100 - minute / 2, riding: true, at: time), at: time, foreground: false) {
+                reloads += 1
+            }
+        }
+        XCTAssertLessThanOrEqual(reloads, 14)
+    }
+
+    func testComplicationTransfersKeepAReserveAndSendTheDisconnectSnapshot() {
+        let now = Date.now
+        func summary(_ battery: Int, at time: Date) -> WatchComplication {
+            WatchComplication(battery: battery, range: nil, odometer: "10", unit: "mi", asOf: time,
+                              riding: false, accent: .orange, focus: .battery)
+        }
+        var policy = ComplicationTransferPolicy()
+        XCTAssertFalse(policy.shouldSend(summary(80, at: now), at: now, enabled: false, remaining: 50))
+        XCTAssertFalse(policy.shouldSend(summary(80, at: now), at: now, enabled: true, remaining: 5))
+        XCTAssertTrue(policy.shouldSend(summary(80, at: now), at: now, enabled: true, remaining: 50))
+        XCTAssertFalse(policy.shouldSend(summary(79, at: now.addingTimeInterval(60)), at: now.addingTimeInterval(60),
+                                         enabled: true, remaining: 49))
+        XCTAssertTrue(policy.shouldSend(summary(79, at: now.addingTimeInterval(61)), at: now.addingTimeInterval(61),
+                                        enabled: true, remaining: 49, force: true))
+        XCTAssertFalse(policy.shouldSend(summary(78, at: now.addingTimeInterval(120)), at: now.addingTimeInterval(120),
+                                         enabled: true, remaining: 48))
+        XCTAssertTrue(policy.shouldSend(summary(78, at: now.addingTimeInterval(1900)), at: now.addingTimeInterval(1900),
+                                        enabled: true, remaining: 48))
+        XCTAssertTrue(policy.shouldSend(summary(70, at: now.addingTimeInterval(1910)), at: now.addingTimeInterval(1910),
+                                        enabled: true, remaining: 47))
+        XCTAssertFalse(policy.shouldSend(summary(60, at: now.addingTimeInterval(1920)), at: now.addingTimeInterval(1920),
+                                         enabled: true, remaining: 5, force: true))
+    }
+
+    // MARK: Delivery
+
+    func testLiveDeliveryResetsWhenUnreachableAndSendsRideChangesAtOnce() {
+        let now = Date.now
+        let start = ContinuousClock.now
+        var live = WatchLiveDelivery()
+        let idle = packet(at: now)
+        XCTAssertEqual(live.next(idle, at: start, reachable: true, requested: false, lowPower: true), .send)
+        let next = packet(at: now.addingTimeInterval(0.5))
+        XCTAssertEqual(live.next(next, at: start + .milliseconds(500), reachable: true, requested: false, lowPower: true),
+                       .schedule(start + .seconds(2)), "Low Power Mode spaces live sends two seconds apart")
+        let riding = packet(at: now.addingTimeInterval(0.6), rideStart: now)
+        XCTAssertEqual(live.next(riding, at: start + .milliseconds(600), reachable: true, requested: false, lowPower: true),
+                       .send, "A ride starting is sent at once")
+        XCTAssertEqual(live.next(riding, at: start + .milliseconds(700), reachable: false, requested: true, lowPower: false),
+                       .idle)
+        XCTAssertEqual(live.next(riding, at: start + .milliseconds(800), reachable: true, requested: false, lowPower: false),
+                       .send, "After reachability returns the latest packet goes at once")
+    }
+}
+
+#if DEBUG && targetEnvironment(simulator)
+extension WatchTests {
+    @MainActor
+    private func session() throws -> (BoardSession, () -> Void) {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        return (BoardSession(defaults: store), { store.removePersistentDomain(forName: suite) })
+    }
+
+    @MainActor
+    func testWatchStartWhileDisconnectedNeverConnects() throws {
+        let (session, cleanup) = try session()
+        defer { cleanup() }
+        var connectRequests = 0
+        let reply = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) {
+            connectRequests += 1
+            return true
+        }
+        XCTAssertEqual(reply, .refused("Connect board on iPhone"))
+        XCTAssertEqual(connectRequests, 0, "No saved trusted board, so no reconnect is requested")
+        XCTAssertEqual(session.state, .offline)
+        XCTAssertNil(session.active)
+        XCTAssertEqual(session.handleWatch(WatchCommand(kind: .endRide, issuedAt: .now)) { true }, .idle)
+    }
+
+    @MainActor
+    func testWatchCommandsAreRefusedInDemo() throws {
+        let (session, cleanup) = try session()
+        defer { cleanup() }
+        session.preview()
+        XCTAssertTrue(session.demo)
+        let reply = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) { true }
+        XCTAssertEqual(reply, .refused("Demo mode on iPhone"))
+        XCTAssertNil(session.active)
+    }
+
+    @MainActor
+    func testWatchCommandsOnAConnectedBoardUseTheRideBoundaryOnly() throws {
+        let (session, cleanup) = try session()
+        defer { cleanup() }
+        var packets: [WatchPacket] = []
+        session.onWatchPacket = { packets.append($0) }
+        session.simulateConnection(board: .demo, id: UUID())
+        let writable = session.writable
+        // The simulated link has no odometer characteristic, so the fresh read the boundary needs
+        // is unavailable and nothing starts.
+        let refused = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) { true }
+        XCTAssertEqual(refused, .refused("Couldn’t start. Check iPhone."))
+        XCTAssertNil(session.active)
+        session.message = nil
+
+        session.beginRide()
+        let ride = try XCTUnwrap(session.active)
+        XCTAssertEqual(packets.last?.rideStart, ride.start)
+        XCTAssertEqual(session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) { true }, .recording)
+        XCTAssertEqual(session.active?.id, ride.id, "An existing ride is not restarted")
+
+        let end = session.handleWatch(WatchCommand(kind: .endRide, issuedAt: .now)) { true }
+        XCTAssertEqual(end, .saved)
+        XCTAssertNil(session.active)
+        XCTAssertEqual(session.prefs.rides.first?.id, ride.id)
+        XCTAssertNil(packets.last?.rideStart)
+        XCTAssertEqual(session.writable, writable, "Watch commands never change write access")
+        XCTAssertEqual(session.state, .live)
+    }
+
+    @MainActor
+    func testWatchStartForSavedBoardAsksForReadOnlyRideConnection() throws {
+        let (session, cleanup) = try session()
+        defer { cleanup() }
+        session.simulateConnection(board: .demo, id: UUID())
+        session.autoConnect = true
+        XCTAssertTrue(session.autoConnect)
+        session.disconnect()
+        XCTAssertEqual(session.state, .offline)
+        var connectRequests = 0
+        let reply = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) {
+            connectRequests += 1
+            return false
+        }
+        XCTAssertEqual(connectRequests, 1)
+        XCTAssertEqual(reply, .refused("Open Coast on iPhone to connect"))
+        XCTAssertEqual(session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) { true }, .connecting)
+        XCTAssertEqual(session.state, .offline, "The closure owns any connection; the handler starts none")
+    }
+}
+#endif

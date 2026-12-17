@@ -1,0 +1,12 @@
+{
+  "images" : [
+    {
+      "filename" : "Board-mini-s-top.png",
+      "idiom" : "universal"
+    }
+  ],
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
