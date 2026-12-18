@@ -17,6 +17,13 @@ extension Snapshot {
         return index
     }
 
+    /// The reported mode count when the reported mode isn't one of the board's modes, such as Hyper (4) on a
+    /// controller that reports 4 modes. A retry can't help, so this is its own reason, not an old reading.
+    var modeOutsideCount: Int? {
+        guard let mode = byte(.mode), let count = byte(.modeCount), count >= 3, !modeValues.contains(mode) else { return nil }
+        return count
+    }
+
     func modeBlocker(baseline: ControllerRecord?, at time: Date) -> String? {
         guard let count = byte(.modeCount), let model = byte(.model) else {
             return "Waiting for the board…"
@@ -24,6 +31,7 @@ extension Snapshot {
         guard count >= 3 else { return "Only \(count) modes found. Controls are off." }
         guard [3, 4, 6].contains(model) else { return "Modes can’t be changed on this board." }
         guard knownBeamsFirmware else { return "Not supported on this board’s firmware." }
+        if let count = modeOutsideCount { return ControlLock.modeOutside(count).text + "." }
         guard selection != nil, fresh(.mode, at: time, seconds: 12),
               fresh(.modeCount, at: time, seconds: 35) else {
             return "Waiting for the board…"
@@ -73,10 +81,9 @@ struct ModeTransaction {
     }
 
     mutating func receive(_ field: Field, _ board: Snapshot, at time: Date) -> Action {
-        guard board.modeBlocker(baseline: request.record, at: time) == nil else { return .stop }
         switch step {
         case .readCount, .readMode, .readCharger, .readSpeed:
-            guard request.matches(board, at: time) else { return .stop }
+            guard board.modeBlocker(baseline: request.record, at: time) == nil, request.matches(board, at: time) else { return .stop }
             switch (step, field) {
             case (.readCount, .modeCount):
                 step = .readMode
@@ -95,16 +102,20 @@ struct ModeTransaction {
         case .writing:
             // An unsolicited mode notification never acknowledges a write.
             return .ignore
-        case .verifyMode:
+        case .verifyMode, .verifyCount:
+            // Once sent, only the read-back of the target on the same controller is proof, as for Beams since
+            // build 17. Parked and fresh readings guarded the write. Requiring them again would expire with the
+            // 3 s speed limit, because no poll runs during a command, and turn a slow acknowledgement into a
+            // false alarm. Link, trust, foreground and no ride are still checked before every read.
+            guard ControllerRecord(board) == request.record, board.selection == Int(request.target) else { return .stop }
+            guard step == .verifyMode else {
+                guard field == .modeCount else { return .ignore }
+                step = .finished
+                return .confirmed
+            }
             guard field == .mode else { return .ignore }
-            guard board.selection == Int(request.target) else { return .stop }
             step = .verifyCount
             return .read(.modeCount)
-        case .verifyCount:
-            guard board.selection == Int(request.target) else { return .stop }
-            guard field == .modeCount else { return .ignore }
-            step = .finished
-            return .confirmed
         case .finished: return .ignore
         }
     }

@@ -4,11 +4,11 @@ import XCTest
 final class DiscoveryTests: XCTestCase {
     func testServiceAndPairingHintBeatNameGuess() throws {
         let frame: [UInt8] = [2, 0, 2, 5, 1, 255, 255, 255]
-        let device = try XCTUnwrap(BoardAdvertisement(name: "Preview deck", services: [Field.vehicle], manufacturer: frame))
+        let device = try XCTUnwrap(BoardAdvertisement(name: "Trevor's deck", services: [Field.vehicle], manufacturer: frame))
         XCTAssertEqual(device.source, .vehicle)
         XCTAssertEqual(device.pairingHint, true)
         XCTAssertEqual(device.versionHint, "1.5.2")
-        XCTAssertNil(BoardAdvertisement(name: "Preview", services: [], manufacturer: frame))
+        XCTAssertNil(BoardAdvertisement(name: "Trevor", services: [], manufacturer: frame))
         XCTAssertNil(BoardAdvertisement(name: "Boosted", services: [Field.vehicle], connectable: false))
     }
 

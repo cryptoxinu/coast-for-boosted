@@ -77,6 +77,10 @@ final class WatchSender: NSObject, WCSessionDelegate {
     private var deadline: ContinuousClock.Instant?
     private var pending: Task<Void, Never>?
     private var contextTime: ContinuousClock.Instant?
+    /// Trip packets: live, queued and the application context's entry for a Watch app opened later.
+    private var outbox = WatchNavOutbox()
+    private var navContext: Data? { outbox.context.flatMap { try? $0.encoded() } }
+    private var navDirty = false
     private let logger = Logger(subsystem: "Coast", category: "Watch")
 
     func start() {
@@ -149,7 +153,7 @@ final class WatchSender: NSObject, WCSessionDelegate {
 
         let now = ContinuousClock.now
         let cacheDue = contextTime.map { now - $0 >= .seconds(retryContext ? 10 : 60) } ?? true
-        let cache = (forceContext && contextAttempt != packet) || packet.stateChanged(since: contextAttempt) ||
+        let cache = navDirty || (forceContext && contextAttempt != packet) || packet.stateChanged(since: contextAttempt) ||
             (cacheDue && (retryContext || (packet.connected && contextAttempt != packet)))
         let live = delivery.next(packet, at: now, reachable: session.isReachable,
                                  requested: requested, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
@@ -167,9 +171,11 @@ final class WatchSender: NSObject, WCSessionDelegate {
             contextTime = now
             var context: [String: Any] = ["coast.snapshot": data]
             if let readings, let saved = try? JSONEncoder().encode(readings) { context["coast.readings"] = saved }
+            if let navContext { context[WatchNav.key] = navContext }
             do {
                 try session.updateApplicationContext(context)
                 retryContext = false
+                navDirty = false
             } catch {
                 retryContext = true
                 logger.error("Watch context update failed, code \((error as NSError).code).")
@@ -189,7 +195,12 @@ final class WatchSender: NSObject, WCSessionDelegate {
             Logger(subsystem: "Coast", category: "Watch").notice("Watch session unavailable.")
             return
         }
-        Task { @MainActor [weak self] in self?.sendLatest(requested: true) }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.deliver(self.outbox.activated())
+            self.sendLatest(requested: true)
+            NotificationCenter.default.post(name: .coastWatchStateChanged, object: nil)
+        }
     }
 
     nonisolated func sessionDidBecomeInactive(_ session: WCSession) {
@@ -204,10 +215,12 @@ final class WatchSender: NSObject, WCSessionDelegate {
         }
     }
 
+    /// Paired, unpaired, Coast installed or removed: the trip setting's footer reads it again.
     nonisolated func sessionWatchStateDidChange(_ session: WCSession) {
         Task { @MainActor [weak self] in
             self?.resetDelivery()
             self?.sendLatest()
+            NotificationCenter.default.post(name: .coastWatchStateChanged, object: nil)
         }
     }
 
@@ -261,18 +274,76 @@ final class WatchSender: NSObject, WCSessionDelegate {
     }
 }
 
+extension WatchSender: NavSending {
+    /// Through `WatchNavOutbox`: live while the Watch is reachable, an end also queued, and the trip's last state,
+    /// without a tap or place, in the application context. A message can still arrive late, so the Watch drops a tap
+    /// older than a few seconds: taps are best effort.
+    func send(nav: WatchNav) {
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        let active = session.activationState == .activated && session.isPaired && session.isWatchAppInstalled
+        deliver(outbox.send(nav, active: active, reachable: active && session.isReachable))
+    }
+
+    /// Forget board: the trip leaves the application context, and nothing with a place stays queued.
+    func forgetTrip() {
+        guard WCSession.isSupported() else { return }
+        if WCSession.default.activationState == .activated { dropQueuedPlaces() }
+        navDirty = true
+        deliver(outbox.forget())
+    }
+
+    private func deliver(_ outs: [WatchNavOutbox.Out]) {
+        guard !outs.isEmpty, WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        let session = WCSession.default
+        for out in outs {
+            switch out {
+            case .message(let nav):
+                guard let data = try? nav.encoded() else { continue }
+                session.sendMessage([WatchNav.key: data], replyHandler: nil) { @Sendable error in
+                    Logger(subsystem: "Coast", category: "Watch").debug("Watch navigation missed, code \((error as NSError).code).")
+                }
+            case .queue(let nav):
+                guard let data = try? nav.encoded() else { continue }
+                dropQueuedPlaces()
+                // Delivered in order once the Watch app runs; the Watch takes a repeat's state once.
+                session.transferUserInfo([WatchNav.key: data])
+            case .context:
+                navDirty = true
+            }
+        }
+        guard navDirty else { return }
+        if snapshot.withLock({ $0 }) == nil {
+            try? session.updateApplicationContext(navContext.map { [WatchNav.key: $0] } ?? [:])
+            navDirty = false
+        } else { sendLatest() }
+    }
+
+    /// Trip packets with a place that earlier versions queued for a Watch out of reach. Cancelled at a trip's end and
+    /// at Forget board, so they never reach the Watch late.
+    private func dropQueuedPlaces() {
+        for transfer in WCSession.default.outstandingUserInfoTransfers {
+            guard let data = transfer.userInfo[WatchNav.key] as? Data,
+                  let nav = try? JSONDecoder().decode(WatchNav.self, from: data), nav.holdsPlace else { continue }
+            transfer.cancel()
+        }
+    }
+}
+
 extension BoardSession {
     var watchRideContext: WatchRideContext {
         WatchRideContext(demo: demo, live: state == .live, recording: active != nil,
                          busy: awaitingMileage || pending != nil,
-                         reconnectable: state == .offline && autoConnect, rideStart: active?.start)
+                         rideStart: active?.start)
     }
 
-    /// Uses the same ride boundary as the Dashboard buttons: a fresh odometer read, then
-    /// start or finish. Nothing here writes, or changes modes or lights. When the board is not
-    /// connected, `connectForRide` may reconnect read-only to the saved board for a ride and
-    /// returns whether it began.
-    func handleWatch(_ command: WatchCommand, connectForRide: () -> Bool) -> WatchCommandReply {
+    /// The Watch's one way in. An End withdraws a start that hasn't begun. A start without a live link on screen goes
+    /// through the ride connection, read-only to the saved board, as the Dashboard's does. Anything else uses the
+    /// same ride boundary as the Dashboard buttons: a fresh odometer read, then start or finish. Nothing here writes,
+    /// or changes modes or lights.
+    func handleWatch(_ command: WatchCommand) -> WatchCommandReply {
+        if command.kind == .endRide, cancelRideFromWatch() { return .cancelled }
+        if command.kind == .startRide, let reply = startRideFromWatch() { return reply }
         switch WatchCommandPolicy.decide(command.kind, context: watchRideContext, ride: command.ride) {
         case .reply(let reply):
             return reply
@@ -281,11 +352,14 @@ extension BoardSession {
             watchRequestedBoundary()
             if active != nil { return .recording }
             return awaitingMileage ? .starting : .refused("Couldn’t start. Check iPhone.")
-        case .connectAndStart:
-            return connectForRide() ? .connecting : .refused("Open Coast on iPhone to connect")
         case .requestFinish:
             requestBoundary(.finish)
             return active == nil ? .saved : .finishing
         }
     }
+}
+
+extension Notification.Name {
+    /// The paired Watch, or Coast on it, changed, or the session activated. Posted on the main actor.
+    static let coastWatchStateChanged = Notification.Name("coast.watchStateChanged")
 }

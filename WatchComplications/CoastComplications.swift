@@ -159,7 +159,7 @@ struct BoardComplicationView: View {
                     if entry.stale {
                         Text("As of \(summary.asOf, style: .time)")
                     } else {
-                        Text("Odometer \(summary.odometerText)")
+                        Text("Stock odometer \(summary.odometerText)")
                     }
                 }
                 .font(.caption).foregroundStyle(.secondary)

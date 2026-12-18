@@ -112,7 +112,7 @@ extension LinkTests {
         lost.connect()
         lost.becameActive()
         XCTAssertEqual(lost.state, .offline)
-        XCTAssertTrue(lost.needsPairing(id))
+        XCTAssertTrue(lost.hold == .pairing && lost.savedID == id)
         XCTAssertEqual(lost.status, .pairAgain)
         XCTAssertFalse(lost.canConnectForRide)
         XCTAssertEqual(store.string(forKey: "pairingLost"), id.uuidString)

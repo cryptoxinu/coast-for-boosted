@@ -1,6 +1,6 @@
 # Coast for Boosted
 
-Coast is an independent iPhone and Apple Watch app for Boosted skateboards, for riders who lost the original app. It connects to the board over Bluetooth, works out which board you have, and shows charge, speed, odometer and a range estimate that learns from how you ride. There is no account, and your rides stay on your phone.
+Coast is an independent iPhone and Apple Watch app for Boosted skateboards, for riders who lost the original app. It connects to the board over Bluetooth, works out which board you have, and shows charge, speed, odometer and a range estimate that learns from how you ride. There is no Coast account. Your ride log lives on your iPhone, and you can choose whether to save Watch workouts to Apple Health.
 
 **Coast has only been ridden on a Mini X.** The other models use the same Bluetooth profile and are set up from Boosted's published specs, but nobody has confirmed them on real hardware yet. Start with the demo, and leave controls locked on your first connection.
 
@@ -32,7 +32,7 @@ You need a Mac with Xcode 16 or later and an iPhone on iOS 17 or later. An Apple
 3. Run `xcodegen generate`, open `Coast.xcodeproj`, and under **Signing & Capabilities** choose your team for each target.
 4. Connect your iPhone, choose the **Coast** scheme and your phone, and press **Run**. The Watch app, widgets and complications build with it.
 
-A free Apple Account works, but Apple's free provisioning expires after 7 days, so you'll need to run it from Xcode again each week. A paid Apple Developer Program membership lasts a year and adds beta distribution to your other devices.
+For a device build, use a team that can provision App Groups and HealthKit. Register the App Group and enable it for each target that uses it.
 
 To look around without a board, run it on a simulator and tap **Try the demo**.
 
@@ -43,15 +43,15 @@ To look around without a board, run it on a simulator and tap **Try the demo**.
 3. Choose your board and tap **Pair** when iOS asks. The first connection only reads. It sends no settings.
 4. Coast shows the model it found and sets stock wheels for it. In **Garage → Advanced → Readings**, check the model, firmware, mode count, charge and odometer against what you know about the board. Stop if anything looks wrong.
 
-After that, Coast connects on its own when you open it, and disconnects about 30 seconds after you leave unless a ride is recording. It remembers your board by its Bluetooth identifier and never picks another board by name. Turn off **Connect automatically** in Garage to connect only when you tap. **Forget board** removes the shortcut and keeps your rides.
+After that, Coast connects on its own when you open it, and disconnects about 30 seconds after you leave unless a ride is recording. It remembers your board by its Bluetooth identifier and never picks another board by name. Turn off **Connect automatically** in Garage to connect only when you tap. **Forget board** keeps recorded rides and clears the saved connection, charge, calibration, trip checks and learned pace for that board.
 
-## What Coast does
+## What Coast does in 0.6.7 (build 20)
 
-- **Board.** Live charge, speed and odometer, with Coast's range next to the board's rated range. While the board is away, it shows the last reading.
-- **Range that learns.** Coast starts from the model's rated range and learns from your riding. It doesn't need **Start ride** or GPS for this: it uses the charge and odometer readings it takes whenever the board is connected.
-- **Rides.** Each recorded ride gets a map colored by energy, speed, elevation or Apple Watch heart rate, plus charts and Wh per mile. Export a route as GPX.
-- **Plan (New York City).** Compares skating, subway, bus and mixed trips against your charge, scores the road quality of each route, warns about rain, and can walk you through a trip step by step.
-- **Widgets, Live Activity and Apple Watch.** Charge and range on the Home and Lock Screen. A recording ride shows on the Lock Screen and in the Dynamic Island. Start or end a ride from the Watch.
+- **Board and range.** See live charge, speed and factory odometer readings. Compare estimated range with the rated range, or set a starting range for a ride mode in **Garage → Battery & range**. Coast learns from changes in charge and mileage even when you aren't recording a ride. It accounts for changes of mode, recent temperatures and the charge left in the pack.
+- **Wheels and rides.** The trip meter uses your wheel setup. GPS calibration and Undo belong to the board you rode. Review recorded rides on a map colored by energy, speed, elevation or Watch heart rate, check Wh per mile and export a route as GPX.
+- **Plan.** Compare skating, walking, transit and mixed trips. See the estimated charge on arrival, hills, rain and street quality. In New York City, Coast can search its bundled subway and bus timetables, including transfers. Apple Maps transit is offered separately.
+- **Directions.** Follow the chosen route with spoken turns, transit stops and automatic rerouting, or open a leg in Apple Maps or Google Maps. Coast can detect arrival and offer Resume after an automatic end. A ride you started yourself has its own End ride button.
+- **Widgets and Apple Watch.** See charge and range on the Home and Lock Screens, follow a ride or trip in a Live Activity, and start or end rides from the Watch. During a guided trip the Watch can show the next turn and tap your wrist. In **Garage → Apple Watch**, **Track trips as Watch workouts** is on by default. Switch it off to follow turns with the Watch app open. **Save rides to Health** controls workout saving separately.
 
 ## Your board's look
 
@@ -71,36 +71,38 @@ Each change needs your tap, fresh zero-speed readings, no charger and no ride in
 
 Coast can't see battery health, individual cells or the remote's charge. It never updates firmware, resets faults, adds modes, or touches acceleration or braking.
 
-## Plan outside New York
+## Plan data and optional services
 
-Plan ships with New York City data: NYC DOT bike routes and pavement ratings, MTA subway and bus schedules, and USGS elevation. Weather comes from the US National Weather Service. Everything else in Coast works anywhere.
+The public build uses bundled NYC subway and bus timetables. **MapKit driving traffic estimates and corridor history are off.** The app still uses Apple Maps for route searches and transit estimates. The private relay and timetable host are also off. Both URL settings ship empty, and you can set up either service independently.
 
-To adapt Plan to another city, edit `Tools/PlanData/build.py`:
+### Live arrivals and alerts
 
-- **Bike lanes and pavement:** point the sources at your city's open data. Pavement ratings are optional.
-- **Transit:** use your agency's GTFS schedule.
-- **Elevation:** change the bounding box. The USGS source covers the US only.
-- **Map:** change the map's starting region in `Coast/PlanModel.swift`.
+Deploy [worker.js](Tools/Relay/worker.js) as a module Worker in your own Cloudflare account. Set a server-side secret named `BUS_KEY` with your MTA Bus Time key for live buses. Subway feeds and alerts work without that key. Configure a rate limiter named `LIMIT` on the Worker. Keep credentials out of the app and source tree.
 
-Then run `python3 Tools/PlanData/build.py <cache-dir> Coast/PlanData`. Outside the US you'll also need another elevation source and another forecast source in `Coast/PlanWeather.swift`.
+In [project.yml](project.yml), set `CoastTransitRelay` under `targets → Coast → info → properties` to your Worker's HTTPS base URL. Omit the `/v1` suffix. Coast appends the paths for subway feeds, bus stops and alerts. Without a relay, Coast uses scheduled times.
 
-### Live train and bus times (optional)
+### Timetable updates
 
-Without setup, Plan uses scheduled times. For live New York times, deploy your own relay to a free Cloudflare account. The full steps are in [Tools/Relay/README.md](Tools/Relay/README.md). In short, from the `Tools/Relay` folder:
+To build fresh NYC schedules from MTA feeds, use Python 3.9 or later from the repository root. Choose separate cache and output folders outside the repository.
 
-1. Run `npx wrangler login`.
-2. For live buses, get a free MTA Bus Time key and run `npx wrangler secret put BUS_KEY`.
-3. Run `./refresh.sh` (Node 22.19 or newer).
-4. Put the address it prints in `CoastTransitRelay` in `project.yml`, run `xcodegen generate`, and build again.
+```sh
+python3 -B Tools/Timetable/compile.py --cache ../coast-cache --out ../coast-timetable
+```
 
-The MTA's terms don't let an app read its feeds directly, which is why the relay exists. Run `./refresh.sh` weekly to keep the schedules current. The app picks up new ones within a day.
+Serve the output's `manifest.json` and `parts/` over HTTPS. Upload the parts first and publish the manifest last. Set `CoastTimetableURL` in the same properties section to the directory URL containing the manifest, without the filename. The app verifies each part before using it. Repeat the compile and upload as schedules change. To update the bundled copy instead, add `--bundle Coast/PlanData/Timetable` when compiling and rebuild the app.
+
+After changing either URL, run `xcodegen generate` and rebuild Coast. To disable a service, clear its setting and regenerate. Bundled schedules have a limited service window. Plan warns when they need updating.
+
+### Plan outside New York
+
+[Tools/PlanData/build.py](Tools/PlanData/build.py) builds street and elevation data from NYC DOT bike routes, pavement ratings and USGS elevation. To change the region, adapt those sources and bounds, then run `python3 Tools/PlanData/build.py <cache-dir> Coast/PlanData`. Transit uses the separate [timetable compiler](Tools/Timetable/compile.py) and NYC-specific feeds, stops and service rules. Outside the US, replace the elevation and National Weather Service sources too.
 
 ## Privacy
 
-- Location is used while a ride with **GPS speed** is recording, and while you plan or follow a trip. When a ride starts, Coast checks for rain only if a recent location fix already exists. Routes are saved only on your iPhone, excluded from backup, and can be deleted.
-- Plan uses Apple Maps for directions and sends a location rounded to about half a mile to the National Weather Service. Your relay, if you set one up, receives feed names and bus stop numbers, never your location.
-- Heart rate comes from the Watch workout and stays on your iPhone, excluded from backup.
-- There is no account, analytics or server of ours. Widgets and the Watch get summaries without board identifiers.
+- Coast uses location for planning, following a trip (including while the phone is locked) and GPS ride recording. A ride-start weather check can use a recent fix. Recorded routes and the temporary trip resume file are excluded from backup. You can turn off route saving or delete saved routes in Garage.
+- Directions and searches use Apple Maps. Opening a leg in another maps app shares the selected route points with it. Weather requests send a location rounded to about half a mile to the National Weather Service. An optional relay receives feed names and bus stop numbers. A timetable host receives requests for the manifest and schedule files.
+- During guidance the Watch receives your position and the route ahead in live messages. Coast leaves places out of the saved Watch context and complications. If enabled and authorized, the Watch saves workouts to Apple Health and shares ride heart rate with the iPhone for the ride map.
+- Coast has no analytics or account service. You decide whether to run the optional transit services.
 
 ## Coast Check
 
@@ -108,6 +110,6 @@ The MTA's terms don't let an app read its feeds directly, which is why the relay
 
 ## Tests
 
-Unit and UI tests run from the Coast scheme. `Tools/RadioReplay/run.sh <simulator UDID>` replays connection, ride and control scenarios against the app's Bluetooth code without a radio.
+Run unit and UI tests from the Coast scheme. The separate CoastCheck scheme has its own tests. `Tools/RadioReplay/run.sh <simulator UDID>` replays connection, ride and control scenarios against the app's Bluetooth code without a radio.
 
 Coast is a community project with no affiliation with Boosted. Product names and pictures identify the hardware it's designed for.

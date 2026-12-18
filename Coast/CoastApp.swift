@@ -13,20 +13,29 @@ struct CoastApp: App {
     @State private var tab = 0
     @State private var watch: WatchSender
     @State private var link: CoastRoute?
+    @State private var trips: TripSession
+    /// Plan's model lives as long as the app, so a guided trip's promise is kept even when Plan was never opened.
+    @State private var plan: PlanModel
+    /// Settles Plan's promise from the rides and the trip, whatever tab shows.
+    @State private var promises: PromiseKeeper
 
     /// WatchConnectivity is activated at launch, before any scene, because a watch request can
     /// launch Coast in the background. A request never writes a board setting.
     init() {
         let session = BoardSession()
+        session.weather = StartWeather.Source()
         let watch = WatchSender()
         var autoStart = WatchAutoStart()
+        /// Set below: a ride the guide asked for, on a trip without a Watch workout, doesn't open one.
+        weak var guided: TripSession?
         session.onWatchPacket = { [weak session, weak watch] packet in
             guard let session, !session.demo else { return }
             watch?.publish(packet)
             WidgetBridge.shared.update(session, packet)
             // Connecting can take longer than the watch's own request window.
             if session.rideRequest != nil { autoStart.watchRequestedStart(at: .now) }
-            if autoStart.observe(rideStart: packet.rideStart, enabled: packet.dashboard.startsWithPhoneRide, at: .now) {
+            if autoStart.observe(rideStart: packet.rideStart, enabled: packet.dashboard.startsWithPhoneRide, at: .now),
+               guided?.guidedRideWithoutWorkout != true {
                 WatchWorkoutLauncher.launch()
             }
         }
@@ -34,17 +43,49 @@ struct CoastApp: App {
             guard let session else { return .refused("Open Coast on iPhone") }
             // Launched by the watch, Coast has no scene to report that it's in the background.
             if UIApplication.shared.applicationState == .background { session.enteredBackground() }
-            if command.kind == .endRide, session.cancelRideFromWatch() { return .cancelled }
-            let connecting = command.kind == .startRide ? session.startRideFromWatch() : nil
-            let reply = connecting ?? session.handleWatch(command, connectForRide: { false })
+            let reply = session.handleWatch(command)
             if command.kind == .startRide, reply.outcome == .starting { autoStart.watchRequestedStart(at: .now) }
             return reply
         }
         watch.onHeartRate = { [weak session] payload in session?.receiveHeartRate(payload) }
         session.migrateHeartRate()
         watch.start()
+        let trips = Self.trips(watch: watch, session: session)
+        trips.metric = { [weak session] in session?.prefs.metric ?? false }
+        let plan = PlanModel(planner: .forLaunch)
+        session.forgetsPlanLearning(in: plan)
+        // Forget board also takes the trip out of the Watch's application context.
+        let forgetPlan = session.onForget
+        session.onForget = { [weak watch] board in
+            forgetPlan?(board)
+            watch?.forgetTrip()
+        }
+        trips.promises = plan
+        trips.ranking = { [plan] in RerouteRanking(plan: plan) }
+        trips.workouts = WatchTripWorkout()
+        trips.tracksTrips = { [weak session] in session?.tracksTripWorkouts ?? false }
+        guided = trips
+        _plan = State(initialValue: plan)
+        _promises = State(initialValue: PromiseKeeper(plan: plan, trips: trips, session: session))
         _session = State(initialValue: session)
         _watch = State(initialValue: watch)
+        _trips = State(initialValue: trips)
+    }
+
+    @MainActor private static func trips(watch: WatchSender, session: BoardSession) -> TripSession {
+        #if DEBUG
+        if let sample = TripSample.session(ProcessInfo.processInfo.arguments, watch: watch) { return sample }
+        #endif
+        let location = TripLocation()
+        location.lend(to: session.gps)
+        location.onRunning = { [weak session] in session?.tripLocation(running: $0) }
+        return TripSession(location: location, voice: TurnVoice(output: SystemSpeech()), activity: TripActivity(),
+                           watch: watch, store: .shared)
+    }
+
+    /// The trip shows over every tab, so the Live Activity and a resumed trip open it wherever Coast was.
+    private var tripCover: Binding<Bool> {
+        Binding(get: { trips.guide != nil }, set: { if !$0 { trips.close() } })
     }
 
     private func publishWatch(_ packet: WatchPacket? = nil) {
@@ -60,15 +101,28 @@ struct CoastApp: App {
                     .tabItem { Label("Board", systemImage: "gauge.with.dots.needle.50percent") }.tag(0)
                 NavigationStack { RideList(session: session) }
                     .tabItem { Label("Rides", systemImage: "point.bottomleft.forward.to.point.topright.scurvepath") }.tag(1)
-                NavigationStack { PlanView(session: session) }
+                NavigationStack { PlanView(session: session, model: plan) }
                     .tabItem { Label("Plan", systemImage: "map") }.tag(3)
                 NavigationStack { Garage(session: session) }
                     .tabItem { Label("Garage", systemImage: "slider.horizontal.3") }.tag(2)
             }
             .preferredColorScheme(.dark)
             .tint(.ember)
+            .environment(trips)
+            .fullScreenCover(isPresented: tripCover) {
+                if let guide = trips.guide {
+                    TripGuideView(guide: guide, session: session) { trips.close() }.environment(trips)
+                }
+            }
+            .alert(trips.resumable.map { "Resume your trip to \($0.destination)?" } ?? "",
+                   isPresented: Binding(get: { trips.resumable != nil && trips.guide == nil }, set: { _ in })) {
+                Button("Resume") { trips.resume(control: session, source: TripPlanner.forLaunch.live) }
+                Button("End trip", role: .destructive) { trips.dropResumable() }
+            }
             .task {
                 publishWatch()
+                trips.loadResumable()
+                promises.start()
                 #if DEBUG
                 let args = ProcessInfo.processInfo.arguments
                 #if targetEnvironment(simulator)
@@ -103,16 +157,32 @@ struct CoastApp: App {
                 if args.contains("-garage") { tab = 2 }
                 if args.contains("-rides") { tab = 1 }
                 if args.contains("-plan") { tab = 3 }
+                if args.contains("-trip-sample") { TripSample.start(trips, control: session) }
                 #endif
             }
             .onChange(of: scene, initial: true) { _, phase in
                 switch phase {
                 case .active:
                     session.becameActive()
+                    trips.becameActive()
+                    Task {
+                        #if DEBUG
+                        // Shows the warning without waiting for a schedule to get old.
+                        if ProcessInfo.processInfo.arguments.contains("-schedule-late") {
+                            await ScheduleStatus.shared.check(now: ScheduleWarning.day("20261230")!)
+                            return
+                        }
+                        #endif
+                        await ScheduleStatus.shared.check()
+                    }
                     watch.start()
                     session.receiveHeartRate(nil)
-                case .background: session.enteredBackground()
-                default: session.resignedActive()
+                case .background:
+                    session.enteredBackground()
+                    trips.resignedActive()
+                default:
+                    session.resignedActive()
+                    trips.resignedActive()
                 }
             }
             .onChange(of: session.prefs.useGPS) { publishWatch() }
@@ -134,6 +204,8 @@ struct CoastApp: App {
             .onChange(of: session.prefs.boardName) { publishWatch() }
             .onOpenURL { url in
                 guard let route = CoastRoute(url) else { return }
+                // The trip activity opens the trip, which shows over any tab.
+                guard route != .trip else { return }
                 link = route
                 tab = route == .rides ? 1 : 0
             }

@@ -102,7 +102,36 @@ extension Replay {
             r.rest()
             let store = r.s.prefs.calibration
             precondition(store?.charges.last?.kind == .seen && store?.trips.isEmpty == true, "\(String(describing: store?.charges))")
-            precondition(store?.chargeRate != ChargeRate(), "Watched charging teaches the charge rate")
+            let board = r.peer.identifier.uuidString
+            precondition(store?.chargeRates?[board] != nil && store?.rate(for: board) != ChargeRate(), "Watched charging teaches this board's rate")
+        }
+        run("passive R20 R5: Forget board takes what it taught, charger and trips, and writes nothing") { r in
+            r.verified()
+            r.advance(5)
+            r.set(.charging, [1])
+            for minute in 1...10 {
+                r.set(.battery, [UInt8(82 + minute)])
+                r.advance(60)
+            }
+            r.set(.charging, [0])
+            var ticks = demoTicks
+            for minute in 1...20 {
+                ticks += Self.ticks(miles: 0.15, setup: r.s.prefs.setup)
+                r.set(.odometer, odometer(ticks))
+                r.set(.battery, [UInt8(92 - minute)])
+                r.advance(60)
+            }
+            r.rest()
+            let board = r.peer.identifier.uuidString
+            let before = r.s.prefs.calibration
+            precondition(before?.trips.count == 1 && before?.charges.isEmpty == false && before?.rate(for: board) != ChargeRate(),
+                         "\(String(describing: before))")
+            r.s.disconnect(forget: true)
+            let after = r.s.prefs.calibration
+            precondition(after?.trips.isEmpty == true && after?.charges.isEmpty == true && after?.chains[board] == nil,
+                         "\(String(describing: after))")
+            precondition(after?.rate(for: board) == ChargeRate(), "The charger it taught goes too")
+            precondition(r.s.rangeModel.trips == 0)
         }
         run("passive: two charges on one link never hide inside a trip") { r in
             r.verified()
@@ -253,7 +282,7 @@ extension Replay {
             r.rest()
             let after = r.s.prefs.calibration
             precondition(after?.chains[key] == before?.chains[key] && after?.charges.isEmpty == true, "\(String(describing: after?.charges))")
-            precondition(after?.chargeRate == ChargeRate(), "Another controller's charging never trains the rate")
+            precondition(after?.rate(for: key) == ChargeRate(), "Another controller's charging never trains the rate")
         }
         run("range N7: two minutes of unchanged board readings never refit the range model") { r in
             r.verified()

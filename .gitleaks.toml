@@ -1,0 +1,7 @@
+# Timetable fixtures hold 8-byte FNV trip keys as hex, which look like API keys to the generic rule.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Timetable trip-key fixtures"
+paths = ['''Tests/Fixtures/Timetable/.*\.expected\.json''']

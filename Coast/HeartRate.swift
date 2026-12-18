@@ -150,4 +150,12 @@ struct WatchHeartRate: Codable, Equatable, Sendable {
               payload.trace.isUsable else { return nil }
         return payload
     }
+
+    /// What the Watch shares after a saved workout: only with heart rate sharing known to be on,
+    /// and only for the iPhone ride the workout joined, trimmed to that ride. A walk or a trip without a ride, or
+    /// readings around the ride, share nothing, so they can't take a real ride's place in the phone's waiting slots.
+    static func forRide(_ trace: HeartRateTrace, ride: ClosedRange<Date>?, settings: WatchDashboard?) -> WatchHeartRate? {
+        guard settings?.showsHeartRate == true, let ride, let trimmed = trace.trimmed(to: ride) else { return nil }
+        return WatchHeartRate(rideStart: ride.lowerBound, trace: trimmed)
+    }
 }

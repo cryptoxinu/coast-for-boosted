@@ -1,6 +1,14 @@
 import SwiftUI
 
 struct Garage: View {
+    /// Every time Coast uses location, in the Info.plist purpose string's terms.
+    static let locationNote = "Location runs during rides, while you follow a trip and when you plan one. Routes stay on this iPhone. While you follow a trip, your Apple Watch gets your position and the route ahead, live, and doesn’t store them."
+
+    static func deleteLocationHistory(routes: RouteStore = .shared) async {
+        routes.deleteAllRoutes()
+        RideAnalysisCache.removeAll()
+    }
+
     @Bindable var session: BoardSession
     @State private var forget = false
     @State private var deleteRoutes = false
@@ -47,7 +55,7 @@ struct Garage: View {
                 LowBatteryAlertToggle(session: session)
                 Button("Delete all routes", role: .destructive) { deleteRoutes = true }
                     .disabled(session.active != nil || session.demo)
-            } header: { Text("Riding") } footer: { Text("Location runs during rides and when you plan a trip. Routes stay on this iPhone.") }
+            } header: { Text("Riding") } footer: { Text(Self.locationNote) }
             if session.savedID != nil && !session.demo {
                 Section("Connection") {
                     if session.status.title != nil { LabeledContent(session.boardName, value: session.status.title ?? "") }
@@ -68,8 +76,7 @@ struct Garage: View {
         .confirmationDialog("Delete all saved routes?", isPresented: $deleteRoutes, titleVisibility: .visible) {
             Button("Delete all routes", role: .destructive) {
                 guard session.active == nil else { return }
-                RouteStore.shared.deleteAllRoutes()
-                RideAnalysisCache.removeAll()
+                Task { await Self.deleteLocationHistory() }
             }
         } message: { Text("Ride stats and heart rate stay.") }
         .toolbar {
@@ -153,7 +160,7 @@ struct Diagnostics: View {
                 if let count = board.byte(.modeCount), count < 3 {
                     Label(ControlLock.modes(count).text, systemImage: "exclamationmark.triangle").foregroundStyle(.yellow)
                 }
-                LabeledContent("Odometer", value: session.prefs.number(board.stockMiles) + " " + session.prefs.unit)
+                LabeledContent("Stock odometer", value: session.prefs.number(board.stockMiles) + " " + session.prefs.unit)
                 if let id = session.savedID, !session.demo { LabeledContent("Board ID", value: String(id.uuidString.suffix(4))) }
                 if let detail = session.failureDetail { LabeledContent("Last problem", value: detail) }
             } header: { Text("Board details") }
@@ -223,7 +230,7 @@ struct Diagnostics: View {
                         .accessibilityIdentifier("beamsAccess-" + field.rawValue)
                 }
             } header: { Text("Beams access") } footer: {
-                Text("What this board offers for each setting. Coast changes a setting only when it offers a write and reads back the new value.")
+                Text("What this board offers for each setting. Coast sends a change only where the board offers a write. The change is confirmed once Coast reads back the new value. Until then it was only sent.")
             }
         }
     }

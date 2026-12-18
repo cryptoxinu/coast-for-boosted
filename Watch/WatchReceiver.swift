@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import OSLog
 import WatchConnectivity
+import WatchKit
 import WidgetKit
 
 @MainActor @Observable
@@ -14,13 +15,26 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
     private(set) var commandStatus: WatchCommandReply?
     private(set) var commandStatusAt: Date?
     private(set) var reachable = false
+    /// The followed trip's leg and next turn, while the phone navigates. Set by the controller, whose desk takes
+    /// trip packets.
+    private(set) var nav: WatchNav?
     @ObservationIgnored var onPacket: ((WatchPacket) -> Void)?
+    /// Every trip packet, live, queued or from the application context, for the controller's desk (S18).
+    @ObservationIgnored var onNavData: ((Data) -> Void)?
+    /// The application context says there's no trip.
+    @ObservationIgnored var onNavForget: (() -> Void)?
+    /// Coast came forward: what the trip shows now.
+    @ObservationIgnored var onNavRefresh: (() -> Void)?
+    /// The session activated, with or without anything from the phone.
+    @ObservationIgnored var onActivated: (() -> Void)?
     @ObservationIgnored var foreground = false
     @ObservationIgnored private var activating = false
     @ObservationIgnored private var waiting = false
     @ObservationIgnored private var visible = false
     @ObservationIgnored private var lastRequest: ContinuousClock.Instant?
     @ObservationIgnored private var pendingCommand: WatchCommand?
+    /// Turns "Waiting for iPhone…" into "iPhone not reachable" when a queued request gets too old to send.
+    @ObservationIgnored private var expiry: Task<Void, Never>?
     /// Heart rate waiting for the session to activate.
     @ObservationIgnored private var pendingHeartRate: Data?
     /// A start the iPhone may still be acting on, so ending the workout must withdraw it.
@@ -49,6 +63,21 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
             reachable = session.isReachable
             loadContext()
         }
+        refreshNav()
+    }
+
+    /// A trip the phone went quiet on is forgotten after `WatchNav.forgetAfter`, checked whenever Coast comes forward.
+    func refreshNav() { onNavRefresh?() }
+
+    func show(_ nav: WatchNav?) {
+        if self.nav != nav { self.nav = nav }
+    }
+
+    /// One firm tap for a turn, Apple's failure pattern for leaving the route. watchOS plays them only while Coast
+    /// is in front or a workout runs; otherwise the trip Live Activity's alert is what reaches the wrist. Taps are
+    /// best effort. Apple's turn haptics need a Watch location session, which Coast doesn't run.
+    func play(_ kind: WatchNav.Tap.Kind) {
+        WKInterfaceDevice.current().play(kind == .turn ? .notification : .failure)
     }
 
     /// Returning completes SwiftUI's watchConnectivity task. Never wake the phone for cached data.
@@ -112,7 +141,7 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
     /// The rider ended a watch ride before the iPhone ride began: don't start one later.
     func cancelPendingStart() {
         if pendingCommand?.kind == .startRide { pendingCommand = nil }
-        if commandStatus?.outcome == .starting || commandStatus?.outcome == .refused { commandStatus = nil }
+        if [.starting, .refused, .waiting].contains(commandStatus?.outcome) { commandStatus = nil }
         if let sent = startSentAt, Date.now.timeIntervalSince(sent) < WatchCommand.startWindow { send(.endRide) }
         startSentAt = nil
     }
@@ -124,16 +153,25 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
 
     private func sendPendingCommand() {
         guard let command = pendingCommand else { return }
-        guard Date.now.timeIntervalSince(command.issuedAt) < WatchCommand.maxAge else {
+        let unsent = command.unsent(at: .now)
+        guard unsent == .waiting else {
             pendingCommand = nil
-            setStatus(.refused("iPhone not reachable"))
+            setStatus(unsent)
             return
         }
         guard WCSession.isSupported(), WCSession.default.activationState == .activated,
               WCSession.default.isReachable, let data = try? command.encoded() else {
-            setStatus(.refused("iPhone not reachable"))
+            // Retried when iPhone becomes reachable. Says so, and says it gave up once the request is too old.
+            setStatus(unsent)
+            expiry?.cancel()
+            expiry = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, command.issuedAt.addingTimeInterval(WatchCommand.maxAge).timeIntervalSinceNow)))
+                guard !Task.isCancelled, let self, self.pendingCommand == command else { return }
+                self.sendPendingCommand()
+            }
             return
         }
+        expiry?.cancel()
         pendingCommand = nil
         startSentAt = command.kind == .startRide ? command.issuedAt : nil
         WCSession.default.sendMessageData(data, replyHandler: { @Sendable [weak self] data in
@@ -179,7 +217,15 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
             updateComplication()
         }
         if let data = context["coast.snapshot"] as? Data { receive(data) }
+        if let data = context[WatchNav.key] as? Data {
+            receive(nav: data)
+        } else if let nav, let data = context["coast.snapshot"] as? Data, let sent = decode(data)?.sentAt, sent > nav.sentAt {
+            // A newer context without a trip, as from a phone that relaunched: nothing is being followed.
+            onNavForget?()
+        }
     }
+
+    private func receive(nav data: Data) { onNavData?(data) }
 
     private func decode(_ data: Data) -> WatchPacket? {
         guard data.count <= 32_768, let incoming = try? JSONDecoder().decode(WatchPacket.self, from: data),
@@ -252,6 +298,7 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
                 return
             }
             self.loadContext()
+            self.onActivated?()
             self.sendIfReady()
             self.sendPendingCommand()
             self.sendPendingHeartRate()
@@ -274,12 +321,19 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
     nonisolated func session(_ session: WCSession, didReceiveApplicationContext context: [String: Any]) {
         let snapshot = context["coast.snapshot"] as? Data
         let readings = context["coast.readings"] as? Data
+        let nav = context[WatchNav.key] as? Data
         Task { @MainActor [weak self] in
             var context: [String: Any] = [:]
             context["coast.snapshot"] = snapshot
             context["coast.readings"] = readings
+            context[WatchNav.key] = nav
             self?.receive(context: context)
         }
+    }
+
+    nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
+        guard let data = message[WatchNav.key] as? Data else { return }
+        Task { @MainActor [weak self] in self?.receive(nav: data) }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveMessageData data: Data) {
@@ -287,6 +341,11 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
     }
 
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+        // A trip end, queued so it arrives even when its live message didn't (S18).
+        if let data = userInfo[WatchNav.key] as? Data {
+            Task { @MainActor [weak self] in self?.receive(nav: data) }
+            return
+        }
         guard let data = userInfo[WatchComplication.key] as? Data, data.count <= 4096,
               let summary = try? JSONDecoder().decode(WatchComplication.self, from: data) else { return }
         Task { @MainActor [weak self] in self?.updateComplication(summary) }
@@ -295,11 +354,17 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
 
 #if DEBUG && targetEnvironment(simulator)
 extension WatchReceiver {
-    /// Screenshot fixture: `-watch-sample board|gps|dashboard|ride|offline`. Simulator debug builds only.
+    /// Screenshot fixture: `-watch-sample board|gps|dashboard|ride|offline|nav|nav-transit`. Simulator debug builds only.
     func startSample(_ page: String) {
+        let trip = UUID()
+        var sequence: Int64 = 0
         Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
                 let now = Date.now
+                if page.hasPrefix("nav") {
+                    sequence += 1
+                    self.nav = Self.sampleNav(trip: trip, sequence: sequence, transit: page == "nav-transit", at: now)
+                }
                 var settings = WatchDashboard()
                 settings.openingPage = page == "offline" ? .dashboard : (page == "offline-board" ? .board : (WatchPage(rawValue: page) ?? .board))
                 let until = now.addingTimeInterval(3)
@@ -326,6 +391,24 @@ extension WatchReceiver {
                 try? await Task.sleep(for: .seconds(1))
             }
         }
+    }
+
+    private static func sampleNav(trip: UUID, sequence: Int64, transit: Bool, at now: Date) -> WatchNav {
+        let path = [(40.71935, -73.95716), (40.72203, -73.96197), (40.71662, -73.96610)].map { WatchNav.Point(lat: $0.0, lon: $0.1) }
+        var nav = WatchNav(trip: trip, sequence: sequence, sentAt: now, validUntil: now.addingTimeInterval(10), leg: .skate,
+                           title: "Skate to Grand St", symbol: "arrow.turn.up.left", distance: "350 ft",
+                           text: "Turn left onto Kent Ave", progress: 0.42, path: path, position: WatchNav.Point(lat: 40.72085, lon: -73.95985))
+        if transit {
+            nav.leg = .transit
+            nav.title = "L to 8 Av"
+            nav.symbol = "tram.fill"
+            nav.distance = nil
+            nav.text = "Get off at 14 St–Union Sq"
+            nav.path = []
+            nav.position = nil
+            nav.transit = .init(line: "L", board: "Bedford Av", exit: "14 St–Union Sq", stops: 4, stopsLeft: 2)
+        }
+        return nav
     }
 }
 #endif

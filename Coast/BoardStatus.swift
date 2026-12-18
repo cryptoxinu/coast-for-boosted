@@ -122,6 +122,8 @@ extension BoardSession {
 enum ControlLock: Equatable {
     case offline, riding, checking, unlock, changed, missing, charging, moving, unavailable
     case modes(Int), firmware(String)
+    /// The board reports a mode at or above its own mode count.
+    case modeOutside(Int)
 
     var text: String {
         switch self {
@@ -136,6 +138,41 @@ enum ControlLock: Equatable {
         case .unavailable: "Not available on this board"
         case .modes(let count): "Only \(count) modes found. Controls are off."
         case .firmware(let version): "Needs firmware 2.7.0–2.7.2. This board has \(version)."
+        case .modeOutside(let count): "Ride mode outside the board’s \(count) modes"
         }
+    }
+}
+
+/// What the pairing guide shows. Pair Again opens it for the board the status is about.
+struct PairingSteps: Equatable {
+    struct Step: Equatable {
+        let title: String
+        let hint: String?
+    }
+
+    /// The board dropped this iPhone, so iOS may still hold the old pairing.
+    var again = false
+    /// Pairing again didn't help, so the old pairing has to go first.
+    var forgetFirst = false
+
+    static let forget = Step(title: "Forget this device", hint: "In iPhone Settings > Bluetooth, tap the info button next to your board.")
+
+    var title: String { again ? "Pair again" : "How to pair" }
+
+    var steps: [Step] {
+        let pair = [Step(title: "Turn on the board", hint: "Leave the remote off."),
+                    Step(title: "Press its power button 5 times", hint: "Quickly. The light flashes blue."),
+                    Step(title: "Tap Connect", hint: "Accept the pairing request.")]
+        guard again else { return pair }
+        return forgetFirst ? [Self.forget] + pair : pair + [Step(title: "Still not pairing? Forget this device", hint: Self.forget.hint)]
+    }
+}
+
+extension BoardSession {
+    /// The pairing guide's steps. Pair Again always opens the recovery steps, for a saved board or one that never
+    /// finished its first pairing, and a saved board that lost its pairing keeps them while Coast scans for it.
+    var pairingSteps: PairingSteps {
+        let again = status == .pairAgain || hold == .pairing
+        return PairingSteps(again: again, forgetFirst: again && forgetDeviceFirst)
     }
 }

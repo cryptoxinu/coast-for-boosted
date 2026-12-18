@@ -94,7 +94,12 @@ extension CoastTests {
             Ride.rangeTrend([ride], source: source, setup: wheel, mode: mode)
         }
         XCTAssertEqual(trend(setup, "A", 2).map(\.id), [ride.id])
-        XCTAssertTrue(trend(tuned, "A", 2).isEmpty)
+        // Release 20 M3: a calibration on the same parts keeps the ride, measured at the new calibration.
+        XCTAssertEqual(trend(tuned, "A", 2).map(\.id), [ride.id])
+        XCTAssertEqual(trend(tuned, "A", 2).first?.miles ?? 0, ride.miles * tuned.calibration, accuracy: 0.00001)
+        var pulley = setup
+        pulley.parts?.teeth = 68
+        XCTAssertTrue(trend(pulley, "A", 2).isEmpty, "Other parts still start over")
         XCTAssertTrue(trend(setup, "B", 2).isEmpty)
         XCTAssertTrue(trend(setup, "A", 1).isEmpty)
         ride.interrupted = true

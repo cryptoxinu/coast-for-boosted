@@ -148,21 +148,24 @@ struct CalibrationChange: Codable, Equatable, Sendable {
     let key: String
     let from: Double
     let to: Double
+    /// The board it was applied to, by record key. Nil in changes saved before F6, which `scopeTuning(to:)` copies
+    /// to each saved board.
+    var board: String?
 
-    init(date: Date, key: String, from: Double, to: Double) {
+    init(date: Date, key: String, from: Double, to: Double, board: String? = nil) {
+        self.board = board
         self.date = date
         self.key = key
         self.from = from
         self.to = to
     }
 
-    func matches(_ setup: Setup) -> Bool { key == setup.key }
-
-    private enum CodingKeys: String, CodingKey { case date, key, from, to, wheel, teeth, customMM }
+    private enum CodingKeys: String, CodingKey { case board, date, key, from, to, wheel, teeth, customMM }
 
     /// Changes saved by earlier versions name a wheel preset instead of a key.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        board = try container.decodeIfPresent(String.self, forKey: .board)
         date = try container.decode(Date.self, forKey: .date)
         from = try container.decode(Double.self, forKey: .from)
         to = try container.decode(Double.self, forKey: .to)
@@ -186,6 +189,18 @@ struct CalibrationChange: Codable, Equatable, Sendable {
         try container.encode(key, forKey: .key)
         try container.encode(from, forKey: .from)
         try container.encode(to, forKey: .to)
+        try container.encodeIfPresent(board, forKey: .board)
+    }
+
+    func matches(_ setup: Setup, board: String?) -> Bool {
+        self.board == board && key == setup.key
+    }
+
+    /// This change, as one `board` made.
+    func on(_ board: String) -> CalibrationChange {
+        var change = self
+        change.board = board
+        return change
     }
 }
 
@@ -263,20 +278,32 @@ extension Setup {
 }
 
 extension Preferences {
+    /// The current board's last Apply on these parts, while it still holds. Another board's changes never show.
     var lastCalibrationChange: CalibrationChange? {
-        calibrationHistory?.last { $0.matches(setup) && $0.to == setup.calibration }
+        calibrationHistory?.last { $0.matches(setup, board: tuningBoard) && $0.to == setup.calibration }
     }
 
-    /// Applies a suggestion the rider confirmed, keeping the old value for undo.
+    /// The date before which `board`'s rides no longer suggest anything.
+    func calibrationDismissed(for board: String) -> Date? { calibrationDismissals?[board] ?? calibrationDismissed }
+
+    mutating func dismissCalibration(for board: String, at date: Date) {
+        var dates = calibrationDismissals ?? [:]
+        dates[board] = date
+        calibrationDismissals = dates
+    }
+
+    /// Applies a suggestion the rider confirmed to the current board (`tuningBoard`), keeping the old value for undo.
+    /// Each board keeps its last 10 changes.
     mutating func apply(_ suggestion: CalibrationSuggestion, at date: Date = .now) {
-        guard suggestion.applicable, setup.sameParts(as: suggestion.setup),
+        guard let board = tuningBoard, suggestion.applicable, setup.sameParts(as: suggestion.setup),
               (0.6...1.5).contains(suggestion.calibration) else { return }
         let current = setup
-        var history = calibrationHistory ?? []
-        history.append(CalibrationChange(date: date, key: current.key, from: current.calibration, to: suggestion.calibration))
-        calibrationHistory = Array(history.suffix(10))
+        let history = (calibrationHistory ?? []) + [CalibrationChange(
+            date: date, key: current.key,
+            from: current.calibration, to: suggestion.calibration, board: board)]
+        calibrationHistory = history.filter { $0.board != board } + history.filter { $0.board == board }.suffix(10)
         setup.calibration = suggestion.calibration
-        calibrationDismissed = date
+        dismissCalibration(for: board, at: date)
     }
 
     @discardableResult
@@ -285,5 +312,25 @@ extension Preferences {
         setup.calibration = change.from
         calibrationHistory?.removeAll { $0 == change }
         return true
+    }
+}
+
+extension BoardSession {
+    /// The GPS suggestion for this board's parts. Another board's rides never count, even on the same wheels, because
+    /// its own controller and tires can read differently.
+    var calibrationSuggestion: CalibrationSuggestion? {
+        guard let board = recordKey else { return nil }
+        return CalibrationAdvisor.suggestion(rides: ownRides, setup: prefs.setup, since: prefs.calibrationDismissed(for: board))
+    }
+
+    /// Hides this board's suggestion until new rides make another. Other boards keep theirs.
+    func dismissCalibration() {
+        guard let board = recordKey else { return }
+        prefs.dismissCalibration(for: board, at: clock())
+    }
+
+    /// Applies to this board only. With no saved board there is nothing to apply to.
+    func applyCalibration(_ suggestion: CalibrationSuggestion) {
+        prefs.apply(suggestion, at: clock())
     }
 }

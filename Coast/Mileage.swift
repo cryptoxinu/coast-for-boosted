@@ -7,6 +7,10 @@ struct Mileage: Codable, Equatable {
     let ticks: UInt32
     let date: Date
     private(set) var origin: UInt32?
+    /// The wheels' speed factor when the trip started. Only trips from before `originSetup` was kept rely on it.
+    private(set) var originFactor: Double?
+    /// The wheels and pulley the trip started on, so the trip reads in true miles. Nil for older trips.
+    private(set) var originSetup: Setup?
     private(set) var discontinuity = false
 
     /// The factory odometer always uses the reported model's stock scale.
@@ -23,6 +27,8 @@ struct Mileage: Codable, Equatable {
         if let previous {
             discontinuity = previous.discontinuity || previous.model != model || ticks < previous.ticks
             origin = discontinuity ? nil : previous.origin
+            originFactor = discontinuity ? nil : previous.originFactor
+            originSetup = discontinuity ? nil : previous.originSetup
         }
     }
 
@@ -31,9 +37,28 @@ struct Mileage: Codable, Equatable {
         guard !discontinuity, let origin, ticks >= origin else { return nil }
         return Self.miles(ticks: ticks - origin, model: model)
     }
-    mutating func restartTrip() {
+    mutating func restartTrip(setup: Setup) {
         origin = ticks
+        originFactor = setup.factor
+        originSetup = setup
         discontinuity = false
+    }
+
+    /// A trip saved with only its factor learns its wheels and pulley the next time it's saved on parts with that
+    /// exact factor, so a later distance calibration no longer resets it.
+    mutating func adopt(_ setup: Setup) {
+        guard trip != nil, originSetup == nil, let originFactor, abs(originFactor - setup.factor) < 1e-9 else { return }
+        originSetup = setup
+    }
+
+    /// The trip as Coast shows it: true miles on `setup`, or stock miles for a trip started before Coast kept the
+    /// wheels. Nil after a wheel or pulley change, until the trip restarts. A distance calibration only sharpens the
+    /// whole trip. The board never sees any of it.
+    func shownTrip(on setup: Setup) -> (miles: Double, stock: Bool)? {
+        guard let trip else { return nil }
+        if let originSetup { return originSetup.sameParts(as: setup) ? (trip * setup.factor, false) : nil }
+        guard let originFactor else { return (trip, true) }
+        return abs(originFactor - setup.factor) < 1e-9 ? (trip * setup.factor, false) : nil
     }
 }
 

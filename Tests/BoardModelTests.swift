@@ -98,6 +98,51 @@ final class BoardModelTests: XCTestCase {
         XCTAssertEqual(BoardModel.stealth.topMPH.last, 23.6)
     }
 
+    func testModeSegmentsUseTheSameDistanceScaleAsTheRide() throws {
+        for model in BoardModel.allCases {
+            var board = Snapshot.demo
+            board.ingest(.model, [UInt8(model.rawValue)])
+            let setup = Setup(model: model, calibration: 1.04)
+            var ride = try XCTUnwrap(Ride(board: board, source: "test", setup: setup, at: .now))
+            ride.end = ride.start.addingTimeInterval(1200)
+            ride.ticks += 100_000
+            ride.remaining -= 30
+            ride.segments = [
+                ModeSegment(mode: 1, ticks: ride.startTicks, battery: ride.initial),
+                ModeSegment(mode: 2, ticks: ride.startTicks + 40_000, battery: ride.initial - 12)
+            ]
+            let segments = try XCTUnwrap(RideExport(ride).segments)
+            XCTAssertEqual(segments[0].miles, ride.miles * 0.4, accuracy: 1e-9, model.name)
+            XCTAssertEqual(segments[1].miles, ride.miles * 0.6, accuracy: 1e-9, model.name)
+            let samples = RangeModel.samples([ride], trips: []).sorted { $0.mode < $1.mode }
+            XCTAssertEqual(samples.count, 2)
+            for (sample, segment) in zip(samples, segments) {
+                XCTAssertEqual(sample.rate, Double(sample.spent) / segment.miles, accuracy: 1e-9, model.name)
+            }
+        }
+    }
+
+    func testStockRangeAndUndoKeepTheirBoardAfterReload() throws {
+        var prefs = Preferences(board: .stealth)
+        prefs.tuningBoard = "first"
+        prefs.choose(ChosenRange(miles: 8, mode: 4))
+        prefs.apply(CalibrationSuggestion(setup: prefs.setup, calibration: 1.03, measured: 1.03,
+                                          rides: 2, miles: 4, applicable: true, cause: nil))
+        var restored = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs))
+        restored.tuningBoard = "second"
+        XCTAssertEqual(restored.setup.calibration, 1)
+        XCTAssertFalse(restored.undoCalibration())
+        restored.tuningBoard = "first"
+        restored.board = .miniS
+        XCTAssertNil(restored.chosenRange)
+        XCTAssertFalse(restored.undoCalibration())
+        restored.board = .stealth
+        XCTAssertEqual(restored.chosenRange, ChosenRange(miles: 8, mode: 4))
+        XCTAssertEqual(restored.setup.calibration, 1.03)
+        XCTAssertTrue(restored.undoCalibration())
+        XCTAssertEqual(restored.setup, Setup(model: .stealth))
+    }
+
     func testPackEnergyDefaultsToTheModelsStockPack() {
         XCTAssertEqual(PackCapacity.wattHours(pack: nil, model: .miniS).wattHours, PackCapacity.standardRange)
         XCTAssertEqual(PackCapacity.wattHours(pack: nil, model: .stealth).wattHours, PackCapacity.extendedRange)
@@ -229,7 +274,7 @@ extension BoardModelTests {
         XCTAssertNil(stock.parts)
         XCTAssertNil(stock.partsName)
         XCTAssertEqual(stock.setup.calibration, 0.98)
-        XCTAssertEqual(stock.chosenRange, 9)
+        XCTAssertEqual(stock.chosenRange, ChosenRange(miles: 9, mode: 2))
         // A keyed pulley table and a custom diameter, with the 68T default for the Caguama.
         var custom = try JSONDecoder().decode(Preferences.self, from: legacyGarage(wheel: "Orangatang Caguama",
                                                                                      pulleys: ["Lunar • Stock": 56], customMM: 90))
@@ -289,7 +334,7 @@ extension BoardModelTests {
         XCTAssertEqual(session.prefs.lastCalibrationChange?.to, 0.98, "Undo still finds the stock change")
         XCTAssertNil(session.message)
         XCTAssertEqual(session.prefs.setup, Setup(model: .miniS, calibration: 0.98), "Same scale as the Mini: stock stays stock")
-        XCTAssertEqual(session.prefs.chosenRange, 9)
+        XCTAssertEqual(session.prefs.chosenRange, ChosenRange(miles: 9, mode: 2))
         XCTAssertEqual(session.prefs.rides[0].setup.model, .miniS)
         XCTAssertEqual(session.prefs.rides[0].miles, oldRideMiles, accuracy: 1e-9)
     }
@@ -304,7 +349,7 @@ extension BoardModelTests {
         XCTAssertNil(session.prefs.parts, "The rider's board is stock")
         XCTAssertEqual(session.prefs.setup.calibration, 0.98 * 80 / 85, accuracy: 1e-12,
                        "The adjustment keeps its real-world meaning on the bigger wheels")
-        XCTAssertEqual(session.prefs.chosenRange, 9)
+        XCTAssertEqual(session.prefs.chosenRange, ChosenRange(miles: 9, mode: 2))
         XCTAssertEqual(session.prefs.rides[0].setup.model, .plus)
         XCTAssertEqual(session.prefs.rides[0].miles, oldRideMiles, accuracy: 1e-9, "Saved distances don't change")
     }

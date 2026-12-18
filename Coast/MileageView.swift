@@ -13,7 +13,7 @@ struct MileageView: View {
             if let reading {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(live == nil ? "Last reading" : "Odometer").font(.subheadline.bold()).foregroundStyle(Color.quiet)
+                        Text(live == nil ? "Last reading" : "Stock odometer").font(.subheadline.bold()).foregroundStyle(Color.quiet)
                         Text("\(p.number(reading.total, digits: 2)) \(p.unit)")
                             .font(.system(.largeTitle, design: .rounded).bold()).monospacedDigit()
                             .minimumScaleFactor(0.65).lineLimit(1)
@@ -28,8 +28,10 @@ struct MileageView: View {
                     }
                 } footer: { Text("Based on stock wheels.") }
                 Section {
-                    if let trip = reading.trip {
-                        LabeledContent("Trip", value: "\(p.number(trip, digits: 2)) \(p.unit)")
+                    if let trip = reading.shownTrip(on: p.setup) {
+                        LabeledContent(trip.stock ? "Trip, stock wheels" : "Trip", value: "\(p.number(trip.miles, digits: 2)) \(p.unit)")
+                    } else if reading.trip != nil {
+                        Text("Wheels changed. Reset the trip.").foregroundStyle(Color.quiet)
                     }
                     Button(reading.trip == nil ? "Start trip" : "Reset trip") { starting = reading.trip == nil; confirm = true }
                         .disabled(live == nil || session.awaitingMileage || session.active != nil || session.pending != nil)

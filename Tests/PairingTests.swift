@@ -37,10 +37,9 @@ final class PairingTests: XCTestCase {
     func testDiscoveryDeadlineBeginsAtActualScan() {
         let start = Date(timeIntervalSince1970: 100)
         let scan = BoardScan(start: start)
-        XCTAssertEqual(scan.secondsLeft(at: start.addingTimeInterval(-1)), 20)
-        XCTAssertEqual(scan.secondsLeft(at: start), 20)
-        XCTAssertEqual(scan.secondsLeft(at: start.addingTimeInterval(19.5)), 1)
-        XCTAssertEqual(scan.secondsLeft(at: start.addingTimeInterval(20)), 0)
+        XCTAssertEqual(scan.deadline, start.addingTimeInterval(20))
+        XCTAssertFalse(scan.acceptsResults(at: start.addingTimeInterval(-1)))
+        XCTAssertTrue(scan.acceptsResults(at: start))
         XCTAssertFalse(scan.acceptsResults(at: start.addingTimeInterval(20)))
         XCTAssertTrue(scan.acceptsResults(at: start.addingTimeInterval(19)))
     }

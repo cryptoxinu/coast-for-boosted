@@ -26,6 +26,8 @@ struct CalibrationTrip: Codable, Equatable, Sendable {
     let end: Date
     /// The most charge, in points, that could have been added unseen. Zero when one link watched the whole trip.
     let hidden: Double
+    /// The forecast temperature during the trip, when Coast already had one. Nil in trips saved before it was kept.
+    var celsius: Double?
     var spent: Int { initial - remaining }
 }
 
@@ -130,7 +132,38 @@ struct PassiveCalibration: Codable, Equatable, Sendable {
     var chains: [String: PointChain] = [:]
     var trips: [CalibrationTrip] = []
     var charges: [ChargeEvent] = []
+    /// Charging learned before rates were kept per board, from whichever boards were saved then. It can't be told
+    /// apart by board, so forgetting any board drops it.
     var chargeRate = ChargeRate()
+    /// Each saved board's own charging, by board ID, so Forget takes a board's with it. Nil in
+    /// stores saved before it was kept.
+    var chargeRates: [String: ChargeRate]?
+
+    /// The rate a board's charges are judged and timed with: its own, plus any learned before rates were per board.
+    func rate(for board: String) -> ChargeRate {
+        let own = chargeRates?[board] ?? ChargeRate()
+        return ChargeRate(points: zip(chargeRate.points, own.points).map(+), minutes: zip(chargeRate.minutes, own.minutes).map(+))
+    }
+
+    /// Adds charging a link watched for `board` after `cursor` to that board's rate. Returns the new cursor.
+    mutating func learnRate(_ readings: [ChargeHistory.Reading], board: String, after cursor: Date?) -> Date? {
+        var own = chargeRates?[board] ?? ChargeRate()
+        let latest = own.learn(readings, after: cursor)
+        if own != ChargeRate() { chargeRates = (chargeRates ?? [:]).merging([board: own]) { $1 } }
+        return latest
+    }
+
+    /// Forget board: everything learned from that board goes, its point chain, trips, charge events and charge rate.
+    /// Sources are "board/pack", so another board's are kept. The rate learned before rates were per board goes too,
+    /// as it may hold this board's charging; the remaining boards' own rates stand without it.
+    mutating func forget(board: String) {
+        let prefix = board + "/"
+        chains[board] = nil
+        trips.removeAll { $0.source.hasPrefix(prefix) }
+        charges.removeAll { $0.source.hasPrefix(prefix) }
+        chargeRates?[board] = nil
+        chargeRate = ChargeRate()
+    }
 
     /// Adds a link's newest point and any charging it saw, in time order.
     @discardableResult
@@ -171,7 +204,7 @@ struct PassiveCalibration: Codable, Equatable, Sendable {
             chain = PointChain(anchor: point, last: point)
             return .charged
         }
-        let verdict = Self.judge(from: chain.anchor, to: point, rides: rides, expected: expected, rate: chargeRate)
+        let verdict = Self.judge(from: chain.anchor, to: point, rides: rides, expected: expected, rate: rate(for: board))
         switch verdict {
         case .trip(let trip):
             trips = Array((trips + [trip]).sorted { $0.end < $1.end }.suffix(Self.tripLimit))
@@ -304,12 +337,16 @@ extension BoardSession {
               passiveLink.latest != nil || passiveLink.charging != nil || !chargeHistory.points.isEmpty else { return }
         var store = prefs.calibration ?? PassiveCalibration()
         let trusted = chargeHistory.points.filter { $0.date <= passiveLink.trustedAt ?? .distantPast }
-        passiveLink.rateCursor = store.chargeRate.learn(trusted, after: passiveLink.rateCursor)
+        passiveLink.rateCursor = store.learnRate(trusted, board: board, after: passiveLink.rateCursor)
         let verdict = store.commit(passiveLink.latest, charging: passiveLink.charging, board: board, rides: prefs.rides,
                                    expected: passiveLink.latest == nil ? nil : rangeModel)
         if passiveLink.latest != nil { passiveLink.committed = true }
         if let verdict { Self.passiveLog.debug("Calibration point: \(String(describing: verdict))") }
         if store != (prefs.calibration ?? PassiveCalibration()) { prefs.calibration = store }
+        if verdict == .trip, let latest = passiveLink.latest,
+           let trip = store.trips.last(where: { $0.end == latest.date && $0.source == latest.source }) {
+            checkTripWeather(trip)
+        }
     }
 
     /// Passive trips for the range model, from this phone's store.
@@ -320,7 +357,8 @@ extension BoardSession {
         let now = clock()
         guard connected, board.fresh(.charging, at: now, seconds: 25), board.isCharging == true,
               let charge = board.byte(.battery), charge < 100 else { return nil }
-        let minutes = Int(((prefs.calibration?.chargeRate ?? ChargeRate()).minutesToFull(from: charge) / 5).rounded(.up)) * 5
+        let rate = savedID.flatMap { prefs.calibration?.rate(for: $0.uuidString) } ?? ChargeRate()
+        let minutes = Int((rate.minutesToFull(from: charge) / 5).rounded(.up)) * 5
         return minutes < 60 ? "\(minutes) min" : "\(minutes / 60) h" + (minutes % 60 == 0 ? "" : " \(minutes % 60) min")
     }
 }

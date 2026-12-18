@@ -11,7 +11,7 @@ final class WidgetSnapshotTests: XCTestCase {
         result.battery = .init(value: 82, date: read)
         result.charging = .init(value: charging, date: read)
         result.range = .init(value: 9.4, date: read)
-        result.odometer = .init(value: 427.6, date: read)
+        result.odometer = .init(value: 369.9, date: read)
         result.mode = .init(value: "Pro", date: read)
         result.lights = .init(value: true, date: read)
         return result
@@ -146,7 +146,7 @@ final class WidgetSnapshotTests: XCTestCase {
             var new = old
             let time = now.addingTimeInterval(second)
             new.battery = .init(value: 82 - Int(second / 120), date: time)
-            new.odometer = .init(value: 427.6 + second / 300, date: time)
+            new.odometer = .init(value: 369.9 + second / 300, date: time)
             let action = policy.next(new, since: old, at: time, foreground: false)
             if action == .reload { reloads += 1 }
             if action != .skip { old = new }

@@ -143,6 +143,11 @@ struct WatchSettings: View {
     var setup: String
     let preferences: Preferences
     @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.scenePhase) private var scenePhase
+    /// What a trip's Watch workout can do on this iPhone, for the Trips footer. Read again on the setting, on coming
+    /// back from Settings or the Watch app, and when the paired Watch or Coast on it changes.
+    @State private var tripWatch = TripWorkoutWatch.ready
+    @State private var watchChanges = 0
 
     var body: some View {
         Form {
@@ -171,11 +176,26 @@ struct WatchSettings: View {
                 Toggle("Start with iPhone rides", isOn: $dashboard.startsWithPhoneRide)
                     .accessibilityIdentifier("watchAutoStart")
                 Toggle("Save rides to Health", isOn: $dashboard.savesToHealth)
+                    .accessibilityIdentifier("watchSavesToHealth")
             } header: {
                 Text("Rides")
             } footer: {
                 Text("Watch rides also record on iPhone.")
             }
+            Section {
+                Toggle("Track trips as Watch workouts", isOn: $dashboard.tracksTrips)
+                    .accessibilityIdentifier("watchTripWorkouts")
+            } header: {
+                Text("Trips")
+            } footer: {
+                Text(WatchDashboard.tripWorkoutsFooter(tracks: dashboard.tracksTrips, savesToHealth: dashboard.savesToHealth,
+                                                       watch: tripWatch))
+                    .accessibilityIdentifier("watchTripWorkoutsFooter")
+            }
+            .task(id: TripWatchRead(tracks: dashboard.tracksTrips, active: scenePhase == .active, changes: watchChanges)) {
+                tripWatch = WatchTripWorkout.status(tracks: dashboard.tracksTrips)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .coastWatchStateChanged)) { _ in watchChanges += 1 }
             Section {
                 NavigationLink {
                     WatchCustomize(dashboard: $dashboard)
@@ -322,4 +342,44 @@ struct WatchPagesEditor: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 }
+
+/// When the Trips footer reads what the Watch can do.
+private struct TripWatchRead: Hashable {
+    let tracks: Bool
+    let active: Bool
+    let changes: Int
+}
 #endif
+
+/// What a trip's Watch workout can do on this iPhone.
+enum TripWorkoutWatch: Equatable, Sendable {
+    case ready
+    /// No Apple Watch is paired.
+    case none
+    /// A Watch is paired without the Coast Watch app.
+    case notInstalled
+    /// Apple Health doesn't let Coast save workouts.
+    case denied
+}
+
+extension WatchDashboard {
+    /// The trip workouts footer, true to what happens now: it promises
+    /// a Health workout only when one is saved, says when no Watch can run one, that taps are best effort, and that a
+    /// change applies from the next trip.
+    static func tripWorkoutsFooter(tracks: Bool, savesToHealth: Bool, watch: TripWorkoutWatch) -> String {
+        let next = "Changes apply from your next trip."
+        switch watch {
+        case .none: return "No Apple Watch is paired with this iPhone, so trips don’t use one."
+        case .notInstalled: return "The Coast Watch app isn’t on your Apple Watch, so trips can’t use it."
+        case .denied where tracks:
+            return "Apple Health doesn’t allow Coast to save workouts, so trips can’t run as Watch workouts, and Watch turns arrive only while the Coast Watch app is open. Allow it in Settings › Privacy & Security › Health › Coast. \(next)"
+        case .ready, .denied: break
+        }
+        let on = savesToHealth
+            ? "On: your Watch keeps directions on screen and taps you at turns, even with your wrist down, and each trip is saved to Apple Health as a workout."
+            : "On: your Watch keeps directions on screen and taps you at turns, even with your wrist down; trips aren’t saved to Apple Health because “Save rides to Health” is off."
+        let off = "Off: no workout is saved, and Watch turns arrive only while the Coast Watch app is open."
+        let taps = "Taps are best effort: one can come late or not at all."
+        return (tracks ? [on, off] : [off, on]).joined(separator: " ") + " \(taps) \(next)"
+    }
+}

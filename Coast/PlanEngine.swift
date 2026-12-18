@@ -7,7 +7,7 @@ struct TripPath: Equatable, Sendable {
 }
 
 struct TripOption: Identifiable, Equatable, Sendable {
-    enum Kind: Equatable, Sendable { case skate, transit, apple }
+    enum Kind: Equatable, Sendable { case skate, transit, apple, walk }
     let id: String
     let kind: Kind
     /// The route with average schedule times. `itinerary` has the current ones.
@@ -15,8 +15,12 @@ struct TripOption: Identifiable, Equatable, Sendable {
     var paths: [TripPath] = []
     var notices: [String] = []
     var conditions = TripConditions()
+    /// Why this street route, or that Apple had only a walking path. Shown on the card.
+    var routeNote: String?
     /// Apple's total, for the option without steps.
     var fixedMinutes = 0.0
+    /// When MapKit gave `fixedMinutes`. Apple's arrival is anchored here, never to a later clock (delta audit R1).
+    var fixedAt: Date?
 
     // Filled in by `timed`.
     private(set) var itinerary: Itinerary
@@ -26,6 +30,19 @@ struct TripOption: Identifiable, Equatable, Sendable {
     private(set) var minutes = 0.0
     private(set) var running = true
     private(set) var alert: ServiceAlert?
+    /// One per subway ride with an alert that changes it.
+    private(set) var impacts: [ServiceImpact] = []
+    /// Each skated leg's seconds, in order: the pace and the hill.
+    private(set) var legs: [LegSeconds] = []
+    /// When the rider is outside, skating or walking, as timed: the weather is judged over these, not the whole trip.
+    private(set) var outside: [DateInterval] = []
+    /// A ride has neither a live time nor a timetable run the re-timed trip still catches, so its times are an
+    /// estimate and no exact arrival is claimed (delta audit R1).
+    private(set) var estimated = false
+
+    /// The other skate route worth seeing: Apple's quickest when Coast picked a calmer one, or the calmer one when
+    /// Coast picked the quickest.
+    static let alternateSkate = "skate/alternate"
 
     init(id: String, kind: Kind, draft: Itinerary = Itinerary(steps: [], extraFares: 0), fixedMinutes: Double = 0) {
         self.id = id
@@ -40,12 +57,24 @@ struct TripOption: Identifiable, Equatable, Sendable {
     var skateMiles: Double { draft.moves.reduce(0) { $0 + ($1.walking ? 0 : $1.miles) } }
     var walkMiles: Double { draft.moves.reduce(0) { $0 + ($1.walking ? $1.miles : 0) } }
     var skateMinutes: Double { itinerary.moves.reduce(0) { $0 + ($1.walking ? 0 : $1.minutes) } }
-    var isLive: Bool { !rides.isEmpty && rides.first?.departs != nil }
+    /// The first ride leaves at a time from a live feed.
+    var isLive: Bool { rides.first.map { $0.departs != nil && $0.source != .scheduled } ?? false }
+    /// Every ride's departure and arrival come from a live feed, so the arrival is live too.
+    var liveArrival: Bool { !rides.isEmpty && rides.allSatisfy { $0.departs != nil && $0.source == .live } }
+    /// False for Apple's transit card when MapKit gave no time. It is still offered, without minutes.
+    var timeKnown: Bool { kind != .apple || fixedMinutes > 0 }
     var lines: String { rides.map(\.line).joined(separator: " → ") }
+    /// The worst alert on the trip, for the card.
+    var impact: ServiceImpact? { impacts.max { $0.kind < $1.kind } }
 
     /// What the skated legs run on. Walking legs and legs without street data are left out.
     var quality: RouteQuality? {
         RouteQuality.blend(draft.moves.compactMap { move in move.walking ? nil : move.quality.map { ($0, move.miles) } })
+    }
+
+    /// Traffic beside the skated legs, from the same street data as `quality`.
+    var roads: RoadSafety? {
+        RoadSafety.blend(draft.moves.compactMap { move in move.walking ? nil : move.safety.map { ($0, move.miles) } })
     }
 
     /// Skated miles on legs with street data. A leg whose street route failed keeps a straight-line guess with none.
@@ -62,6 +91,13 @@ struct TripOption: Identifiable, Equatable, Sendable {
         return RoadScore(quality, miles: coveredMiles, coverage: coverage)
     }
 
+    /// Road safety of the skated legs, under the same rule as `road`. Without enough street data it says nothing,
+    /// never that a route is calm.
+    var safety: SafetyScore? {
+        guard skateMiles > 0.05, let roads, coverage >= Self.minimumCoverage else { return nil }
+        return SafetyScore(roads, coverage: coverage)
+    }
+
     /// When to set off for the first live departure, by the same rule as trip guidance. Nil once that is
     /// under a minute away, when the card says when the train leaves instead.
     func leaveBy(from now: Date) -> Date? {
@@ -70,49 +106,99 @@ struct TripOption: Identifiable, Equatable, Sendable {
         return leave.timeIntervalSince(now) >= 60 ? leave : nil
     }
 
-    /// Works out times, battery and alerts for one ride mode. Needs no network, so previews are instant.
+    /// Needs no network, so previews are instant.
     func timed(_ rider: PlanRider, mode: Int?, live: LiveTransit, at now: Date) -> TripOption {
         var result = self
-        if skateMiles > 0.05, let charge = rider.charge, let energy = rider.energy {
-            result.modes = ModePlan.all(energy, miles: skateMiles, conditions: conditions, charge: charge.percent, reserve: rider.reserve,
-                                        modes: rider.modes)
-        } else { result.modes = [] }
+        func plans(_ conditions: TripConditions) -> [ModePlan] {
+            guard skateMiles > 0.05, let charge = rider.charge, let energy = rider.energy else { return [] }
+            return ModePlan.all(energy, miles: skateMiles, conditions: conditions, charge: charge.percent, reserve: rider.reserve, modes: rider.modes)
+        }
+        result.modes = plans(result.conditions)
         result.battery = result.modes.first { $0.mode == mode } ?? ModePlan.pick(result.modes, current: rider.mode)
         let speed = result.battery?.mode ?? mode ?? rider.mode ?? 2
         guard kind != .apple else { return result }
-        var clock = now
-        result.running = true
-        result.itinerary.steps = draft.steps.map { step in
-            switch step {
-            case .move(var move):
-                if !move.inStation {
-                    move.minutes = move.walking ? move.miles / TransitOptions.walkingMPH * 60
-                        : rider.pace.minutes(miles: move.miles, quality: move.quality, mode: speed)
+        // Times every step in one ride mode: skate legs at its pace, then train and bus departures from there.
+        func time(_ speed: Int) {
+            var clock = now
+            result.running = true
+            result.estimated = false
+            result.legs = []
+            result.outside = []
+            result.itinerary.steps = draft.steps.map { step in
+                switch step {
+                case .move(var move):
+                    if !move.inStation {
+                        if move.walking {
+                            move.minutes = move.miles / TransitOptions.walkingMPH * 60
+                        } else {
+                            let leg = rider.pace.seconds(miles: move.miles, quality: move.quality, timing: move.timing, mode: speed)
+                            result.legs.append(leg)
+                            move.minutes = leg.minutes
+                        }
+                        if move.minutes > 0 { result.outside.append(DateInterval(start: clock, duration: move.minutes * 60)) }
+                    }
+                    clock += (move.minutes + move.station) * 60
+                    return .move(move)
+                case .ride(var ride):
+                    switch live.departure(for: ride, after: clock, now: now) {
+                    case .at(let next):
+                        // Another line can get there first. Its own stop count applies, and the scheduled terminal doesn't.
+                        ride.liveStops = next.route == ride.route ? nil : next.calls.isEmpty ? ride.stops : next.calls.count - 1
+                        ride.route = next.route
+                        ride.departs = next.departs
+                        // Where the time came from goes with it: a live departure isn't a live arrival.
+                        ride.source = next.source
+                        ride.fetched = next.fetched
+                        ride.wait = next.departs.timeIntervalSince(clock) / 60
+                        ride.minutes = next.arrives.timeIntervalSince(next.departs) / 60
+                    case .notRunning: result.running = false
+                    case .unknown:
+                        ride.departs = nil
+                        ride.source = .scheduled
+                        ride.fetched = nil
+                        ride.timetableDeparts = nil
+                        // The router chose its run for its own guess at the rider's pace. Re-timed, check it again:
+                        // still catchable, its wait is exact; missed or unknown, the times are an estimate.
+                        if let departs = ride.scheduledDeparts, let arrives = ride.scheduledArrives,
+                           departs >= clock + LiveTransit.margin {
+                            ride.timetableDeparts = departs
+                            ride.wait = departs.timeIntervalSince(clock) / 60
+                            ride.minutes = arrives.timeIntervalSince(departs) / 60
+                        } else {
+                            ride.wait = ride.scheduledWait
+                            ride.minutes = ride.scheduled
+                            result.estimated = true
+                        }
+                    }
+                    clock += (ride.wait + ride.minutes) * 60
+                    return .ride(ride)
                 }
-                clock += (move.minutes + move.station) * 60
-                return .move(move)
-            case .ride(var ride):
-                switch live.departure(for: ride, after: clock, now: now) {
-                case .at(let departs, let minutes, let route, let stops):
-                    // Another line can get there first. Its own stop count applies, and the scheduled terminal doesn't.
-                    ride.liveStops = route == ride.route ? nil : stops
-                    ride.route = route
-                    ride.departs = departs
-                    ride.wait = departs.timeIntervalSince(clock) / 60
-                    ride.minutes = minutes
-                case .notRunning: result.running = false
-                case .unknown:
-                    ride.departs = nil
-                    ride.wait = ride.scheduledWait
-                    ride.minutes = ride.scheduled
-                }
-                clock += (ride.wait + ride.minutes) * 60
-                return .ride(ride)
+            }
+            result.minutes = result.itinerary.minutes
+        }
+        time(speed)
+        result.alert = live.alert(for: result.rides.filter { !$0.bus }.map(\.route))
+        result.impacts = result.rides.compactMap { ride in
+            live.impact(for: ride).map { impact in
+                var impact = impact
+                impact.live = ride.departs != nil
+                return impact
             }
         }
-        result.minutes = result.itinerary.minutes
-        result.alert = live.alert(for: result.rides.filter { !$0.bus }.map(\.line))
         return result
+    }
+}
+
+extension TripOption {
+    /// Each skated leg's prediction, for the trip's promise. Nil without a battery plan to name the mode.
+    func predictions(scale: Double, setup: Setup?) -> [LegPrediction]? {
+        guard let mode = battery?.mode, let setup else { return nil }
+        let moves = itinerary.moves.filter { !$0.walking && !$0.inStation }
+        guard moves.count == legs.count, !legs.isEmpty else { return nil }
+        return zip(moves, legs).map { move, leg in
+            LegPrediction(miles: move.miles, base: leg.base / max(scale, 0.01) + leg.hill, exposure: 0, predicted: leg.total,
+                          mode: mode, setup: setup)
+        }
     }
 }
 
@@ -123,42 +209,122 @@ struct TripContext: Equatable, Sendable {
 
 /// Compares options in minutes. Every penalty is a project choice.
 enum TripScore {
-    static func cost(_ option: TripOption, _ context: TripContext) -> Double? {
-        guard option.running else { return nil }
-        var cost = option.minutes
+    /// What an option's cost is made of, so the card can say why it lost.
+    enum Cause: Hashable, Sendable {
+        case ice, rain(Date), wet, batteryShort, batteryTight, busyRoads, dark, rough, changes, service(String)
+
+        /// Rain at another hour, or an alert on another line, is still the same kind of cost.
+        fileprivate var family: String {
+            switch self {
+            case .rain: "rain"
+            case .service: "service"
+            default: "\(self)"
+            }
+        }
+    }
+
+    struct Verdict: Equatable, Sendable {
+        /// Nil when the option is ruled out.
+        var cost: Double?
+        var blocker: Cause?
+        var penalties: [Cause: Double] = [:]
+
+        fileprivate mutating func add(_ cause: Cause?, _ minutes: Double) {
+            cost = cost.map { $0 + minutes }
+            if let cause, minutes > 0 { penalties[cause, default: 0] += minutes }
+        }
+
+        /// What costs this option most against `other`: what rules it out, or the penalty that grows most.
+        func worse(than other: Verdict) -> Cause? {
+            if let blocker { return blocker }
+            func total(_ family: String, _ verdict: Verdict) -> Double {
+                verdict.penalties.filter { $0.key.family == family }.reduce(0) { $0 + $1.value }
+            }
+            let growth: [(cause: Cause, minutes: Double)] = penalties.keys.map { ($0, total($0.family, self) - total($0.family, other)) }
+            return growth.filter { $0.minutes > 0 }
+                .max { a, b in a.minutes == b.minutes ? a.cause.family > b.cause.family : a.minutes < b.minutes }?.cause
+        }
+    }
+
+    static func judge(_ option: TripOption, _ context: TripContext) -> Verdict {
+        guard option.running else { return Verdict() }
+        var verdict = Verdict(cost: option.minutes)
         let skating = option.skateMinutes
         if skating > 0.5 {
             switch option.battery?.oneWay.reach {
-            case .short: return nil
-            case .tight: cost += 12
+            case .short: return Verdict(blocker: .batteryShort)
+            case .tight: verdict.add(.batteryTight, 12)
             default: break
             }
-            if option.battery?.oneWay.reach == .ok, option.battery?.roundTrip.reach == .short { cost += 3 }
+            if option.battery?.oneWay.reach == .ok, option.battery?.roundTrip.reach == .short { verdict.add(.batteryTight, 3) }
             switch context.weather?.road {
-            case .ice: return nil
-            case .rain: cost += 10 + skating * 2
-            case .wet: cost += 4 + skating * 0.5
+            case .ice: return Verdict(blocker: .ice)
+            case .rain(let date): verdict.add(.rain(date), 10 + skating * 2)
+            case .wet: verdict.add(.wet, 4 + skating * 0.5)
             default: break
             }
-            if let quality = option.quality {
-                cost += skating * (0.2 * (1 - quality.lanes) + quality.rough)
-            }
-            if context.dark { cost += skating * 0.1 }
+            // Traffic beside the board, worse without a lane. Street data, not crash risk.
+            if let roads = option.roads { verdict.add(.busyRoads, skating * busyWeight(roads)) }
+            if let quality = option.quality { verdict.add(.rough, skating * quality.rough) }
+            // At night, traffic matters more. Without street data every stretch counts a little.
+            if context.dark { verdict.add(.dark, skating * (option.roads.map { 0.2 * $0.busy } ?? 0.1)) }
         }
+        if case .rain(let date) = context.weather?.road { verdict.add(.rain(date), option.walkMiles * 8) }
         if !option.rides.isEmpty {
             // A missed connection costs more than the average wait suggests.
-            cost += 2 + Double(option.rides.count - 1) * 3 + Double(option.draft.extraFares) * 3
-            if case .rain = context.weather?.road { cost += option.walkMiles * 8 }
+            verdict.add(nil, 2)
+            verdict.add(.changes, Double(option.rides.count - 1) * 3 + Double(option.draft.extraFares) * 3)
+            for impact in option.impacts { verdict.add(.service(impact.label), cost(impact)) }
         }
         // Apple gives a time but no steps, so prefer an option Coast can explain when they're close.
-        if option.kind == .apple { cost += 5 }
-        return cost
+        if option.kind == .apple { verdict.add(nil, 5) }
+        return verdict
     }
 
-    static func ranked(_ options: [TripOption], _ context: TripContext) -> [TripOption] {
+    static func cost(_ option: TripOption, _ context: TripContext) -> Double? { judge(option, context).cost }
+
+    /// Minutes added per skated minute for traffic without a lane and rough surface. Used to pick a skate leg's street route.
+    static func streetWeight(_ quality: RouteQuality?, _ roads: RoadSafety?) -> Double {
+        (roads.map(busyWeight) ?? 0) + (quality?.rough ?? 0)
+    }
+
+    static func busyWeight(_ roads: RoadSafety) -> Double { 0.3 * roads.busyNoLane + 0.1 * roads.busyLane }
+
+    /// A live train means the line runs, whatever the alert says, so only some doubt is left.
+    static func cost(_ impact: ServiceImpact) -> Double {
+        switch impact.kind {
+        case .suspended: impact.live ? 3 : 30
+        case .slow, .fewer: impact.live ? 2 : 6
+        case .changed: 3
+        }
+    }
+
+    static func ranked(_ options: [TripOption], _ context: TripContext) -> [TripOption] { ranked(options) { _ in context } }
+
+    /// The kind of transit way: with skating, all bus, all subway, or both.
+    static func family(_ option: TripOption) -> String {
+        option.skateMiles > 0 ? "mixed" : option.rides.allSatisfy(\.bus) ? "bus" : option.rides.allSatisfy { !$0.bus } ? "subway" : "transit"
+    }
+
+    /// The first `count` of `ranked`, keeping the best of each family of transit way first, in rank order.
+    static func shortlist(_ ranked: [TripOption], count: Int) -> [TripOption] {
+        var families: Set<String> = [], kept: Set<String> = []
+        for option in ranked where families.insert(option.kind == .transit ? family(option) : "\(option.kind)").inserted { kept.insert(option.id) }
+        let reserved = ranked.filter { kept.contains($0.id) }.prefix(count)
+        var room = count - reserved.count
+        let chosen = Set(reserved.map(\.id))
+        return ranked.filter { option in
+            if chosen.contains(option.id) { return true }
+            room -= 1
+            return room >= 0
+        }
+    }
+
+    /// Each option judged with its own weather.
+    static func ranked(_ options: [TripOption], _ context: (TripOption) -> TripContext) -> [TripOption] {
         var scored: [(option: TripOption, cost: Double)] = []
         for option in options {
-            if let cost = cost(option, context) { scored.append((option, cost)) }
+            if let cost = cost(option, context(option)) { scored.append((option, cost)) }
         }
         // Road quality is a mild weight, at most half a minute, so it settles near-ties without hiding a faster option.
         // Without skating there's no rough surface, so no road score costs nothing.
@@ -170,12 +336,120 @@ enum TripScore {
     /// Up to half a minute for the roughest route, nothing for a perfect one or one without skating.
     static func roadWeight(_ option: TripOption) -> Double { 0.5 * (1 - Double(option.road?.value ?? 100) / 100) }
 
+    static func smoothest(_ options: [TripOption], _ context: TripContext) -> String? { smoothest(options) { _ in context } }
+
     /// The option with clearly the best road quality among those the rider can take.
-    static func smoothest(_ options: [TripOption], _ context: TripContext) -> String? {
-        let scored = options.filter { cost($0, context) != nil }
+    static func smoothest(_ options: [TripOption], _ context: (TripOption) -> TripContext) -> String? {
+        let scored = options.filter { cost($0, context($0)) != nil }
             .compactMap { option in option.road.map { (option.id, $0.value) } }.sorted { $0.1 > $1.1 }
         guard scored.count > 1, scored[0].1 >= 70, scored[0].1 - scored[1].1 >= 5 else { return nil }
         return scored[0].0
+    }
+
+    /// A walk this short isn't worth the board: under 12 minutes, and within 8 of the quickest skate.
+    static func isShortWalk(_ option: TripOption, among options: [TripOption]) -> Bool {
+        guard option.kind == .walk, option.running, option.minutes <= 12 else { return false }
+        let skate = options.filter { $0.kind == .skate && $0.running }.map(\.minutes).min()
+        return skate.map { option.minutes - $0 <= 8 } ?? true
+    }
+
+    /// "Subway" in "Subway recommended."
+    static func mode(_ option: TripOption) -> String {
+        switch option.kind {
+        case .skate: return "Skating"
+        case .walk: return "Walking"
+        case .apple: return "Transit"
+        case .transit:
+            if option.rides.allSatisfy({ !$0.bus }) { return "Subway" }
+            return option.rides.allSatisfy(\.bus) ? "Bus" : "Transit"
+        }
+    }
+
+    /// The cause in a sentence: "1 min faster, but rain from 3 PM."
+    static func phrase(_ cause: Cause, _ option: TripOption, now: Date) -> String {
+        switch cause {
+        case .ice: return "icy streets. Don’t skate"
+        case .rain(let date): return "rain " + RideWeather.when(date, now: now)
+        case .wet: return "streets are wet"
+        case .batteryShort: return "not enough battery"
+        case .batteryTight: return "battery is tight"
+        case .busyRoads:
+            let bare = option.roads?.busyNoLane ?? 0
+            return bare >= 0.5 ? "mostly busy roads without bike lanes" : bare >= 0.25 ? "some busy roads without bike lanes" : "busy roads"
+        case .dark: return option.roads == nil ? "dark streets" : "dark busy streets"
+        case .rough: return "rough pavement"
+        case .changes:
+            let changes = option.rides.count - 1
+            return changes > 0 ? "\(changes) change\(changes == 1 ? "" : "s")" : "\(option.draft.extraFares + 1) fares"
+        case .service(let label): return label
+        }
+    }
+
+    /// One line for an option that isn't the recommended one: why it lost, or how much slower it is. Nil when the
+    /// card already says it all: the Fastest tag with nothing against it, or a skate route whose route note
+    /// compares it with the other skate route. Those keep only what rules them out.
+    static func note(_ option: TripOption, _ verdict: Verdict, best: TripOption, _ winner: Verdict, fastest: Bool, now: Date) -> String? {
+        if verdict.blocker == .batteryShort { return "Not enough battery for this." }
+        guard option.timeKnown else { return nil }
+        if option.kind == .skate, let route = option.routeNote, route != TripPlanner.walkingPath {
+            return verdict.blocker == .ice ? "Icy streets. Don’t skate." : nil
+        }
+        // The tag says Fastest, so the line gives only the cause.
+        if fastest { return verdict.worse(than: winner).map { sentence(phrase($0, option, now: now)) } }
+        let faster = Int(best.minutes.rounded()) - Int(option.minutes.rounded())
+        if faster > 0 {
+            let lead = "\(faster) min faster"
+            return verdict.worse(than: winner).map { "\(lead), but \(phrase($0, option, now: now))." } ?? "\(lead)."
+        }
+        if verdict.blocker == .ice { return "Icy streets. Don’t skate." }
+        if let impact = option.impact, impact.kind == .suspended { return "\(impact.label). Check service." }
+        return faster < 0 ? "\(-faster) min slower." : "Same time."
+    }
+
+    /// "mostly busy roads" as a line of its own: "Mostly busy roads."
+    private static func sentence(_ phrase: String) -> String { phrase.prefix(1).uppercased() + phrase.dropFirst() + "." }
+
+    /// What each of two skate routes is, in minutes against the other one as timed: "2 min longer · protected lanes
+    /// most of the way" and "2 min quicker · busy roads". Never "faster route" or "busier route", whose
+    /// comparison isn't named. Without street data on both routes there is nothing to say about their streets,
+    /// so neither gets a note.
+    static func routes(calm: TripOption, busy: TripOption, _ context: TripContext, now: Date) -> (calm: String?, busy: String?) {
+        guard calm.road != nil, calm.safety != nil, busy.road != nil, busy.safety != nil else { return (nil, nil) }
+        let why = judge(busy, context).worse(than: judge(calm, context)).flatMap { cause -> Cause? in
+            switch cause {
+            case .busyRoads, .dark, .rough: cause
+            default: nil
+            }
+        }
+        let gain = if (calm.roads?.separated ?? 0) >= 0.5 { "protected lanes most of the way" } else {
+            switch why {
+            case .busyRoads, .dark: "calmer streets"
+            case .rough: "smoother pavement"
+            default: "better streets"
+            }
+        }
+        let cost = why.map { phrase($0, busy, now: now) } ?? "busy roads"
+        let extra = Int(calm.minutes.rounded()) - Int(busy.minutes.rounded())
+        if extra == 0 { return ("Same time · " + gain, "Same time · " + cost) }
+        let longer = "\(abs(extra)) min longer · ", quicker = "\(abs(extra)) min quicker · "
+        return extra > 0 ? (longer + gain, quicker + cost) : (quicker + gain, longer + cost)
+    }
+
+    /// Why the recommended option beats the fastest one. Nil when nothing but time separates them.
+    static func headline(_ best: TripOption, _ winner: Verdict, fastest: TripOption, _ verdict: Verdict, now: Date) -> String? {
+        guard let cause = verdict.worse(than: winner) else { return nil }
+        let extra = Int(best.minutes.rounded()) - Int(fastest.minutes.rounded())
+        let recommended = "\(mode(best)) recommended."
+        switch cause {
+        case .rain(let date): return "Rain \(RideWeather.when(date, now: now)). " + recommended
+        case .ice: return "Icy streets. " + recommended
+        case .wet: return "Wet streets. " + recommended
+        case .batteryShort, .batteryTight: return "Battery is tight. " + recommended
+        case .busyRoads, .dark: return "Calmer streets for \(extra) more min."
+        case .rough: return "Smoother streets for \(extra) more min."
+        case .changes: return "Fewer changes for \(extra) more min."
+        case .service(let label): return "\(label). " + recommended
+        }
     }
 
     /// Says when skating replaces a change of trains, and what it saves.
@@ -199,24 +473,36 @@ enum TripScore {
     }
 
     static func reason(_ best: TripOption, among options: [TripOption], _ context: TripContext) -> String {
-        let skate = options.first { $0.kind == .skate }
+        reason(best, among: options) { _ in context }
+    }
+
+    static func reason(_ best: TripOption, among options: [TripOption], _ context: (TripOption) -> TripContext) -> String {
+        let skate = options.first { $0.kind == .skate && $0.id != TripOption.alternateSkate }
         guard best.kind != .skate else {
-            switch context.weather?.road {
+            switch context(best).weather?.road {
             case .rain: return "Rain on the way. Skating is still quickest."
             case .wet: return "Streets are wet. Take it slow."
             default: break
             }
             if best.battery?.oneWay.reach == .tight { return "Battery is tight." }
-            if let other = options.filter({ $0.kind != .skate && $0.running }).min(by: { $0.minutes < $1.minutes }), other.minutes - best.minutes >= 2 {
+            if let other = options.filter({ $0.kind != .skate && $0.running && $0.timeKnown }).min(by: { $0.minutes < $1.minutes }),
+               other.minutes - best.minutes >= 2 {
                 return "\(Int(other.minutes - best.minutes)) min faster than transit."
             }
-            return (best.quality?.lanes ?? 0) >= 0.5 ? "\(Int((best.quality?.lanes ?? 0) * 100))% bike lanes." : "Best balance of time and effort."
+            guard (best.quality?.lanes ?? 0) >= 0.5 else { return "Best balance of time and effort." }
+            return "\(Int((best.quality?.lanes ?? 0) * 100))% bike lanes."
         }
-        switch context.weather?.road {
+        // The weather the skate would have met.
+        let road = context(skate ?? best).weather?.road
+        switch road {
         case .ice: return "Streets may be icy. Don’t skate."
-        case .rain where best.skateMiles < (skate?.skateMiles ?? 0): return "Keeps you out of the rain."
+        // Walking is out in it too. What it saves is the board.
+        case .rain where best.kind == .walk: return "Short walk · no board on wet streets."
+        case .rain where best.skateMiles < (skate?.skateMiles ?? 0):
+            return best.skateMiles == 0 ? "Keeps you out of the rain." : "Less skating in the rain."
         default: break
         }
+        if isShortWalk(best, among: options) { return "Short walk · leave the board." }
         if let text = shortcut(best, among: options) { return text }
         switch skate?.battery?.oneWay.reach {
         case .short: return "Not enough battery to skate the whole way."
@@ -224,7 +510,7 @@ enum TripScore {
         default: break
         }
         if let skate, skate.minutes - best.minutes >= 2 { return "\(Int(skate.minutes - best.minutes)) min faster than skating." }
-        if context.weather?.road == .wet { return "Streets are wet." }
+        if road == .wet { return "Streets are wet." }
         return "About as fast as skating, with less battery."
     }
 }

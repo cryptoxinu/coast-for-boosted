@@ -21,9 +21,9 @@
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>Coast shows your heart rate and active energy during a ride, and adds the ride's heart rate to its map on your iPhone.</string>
+	<string>Coast shows your heart rate and active energy during a ride or a trip, and adds a recorded ride’s heart rate to its map on your iPhone.</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>Coast saves your rides as skateboarding workouts. A workout keeps Coast open with your wrist down.</string>
+	<string>Coast saves your rides as skateboarding workouts, and trips you follow as walking or skating workouts. A workout keeps Coast on screen with your wrist down.</string>
 	<key>WKApplication</key>
 	<true/>
 	<key>WKBackgroundModes</key>

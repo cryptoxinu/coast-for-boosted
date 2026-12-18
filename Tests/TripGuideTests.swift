@@ -2,14 +2,16 @@ import SwiftUI
 import XCTest
 @testable import Coast
 
-/// Stands in for the board session. Records what trip guidance asked for; never touches a radio.
-@MainActor
+/// Stands in for the board session. Records what trip guidance asked for; never touches a radio. Observable, as
+/// `BoardSession` is, so a trip session follows it without a view.
+@MainActor @Observable
 private final class FakeRides: TripRideControl {
     enum Start { case atOnce, waits, fails }
     var connected = true
     var recording: (id: UUID, trip: UUID?)?
     var awaitingMileage = false
     var start = Start.atOnce
+    var link: UUID? = UUID()
     /// Like the real session, a finish can wait for its mileage reading.
     var finishWaits = false
     private(set) var boundaries: [MileageBoundary] = []
@@ -36,6 +38,9 @@ private final class FakeRides: TripRideControl {
         awaitingMileage = false
         recording = (UUID(), nil)
     }
+
+    /// The board dropped and came back: a new link.
+    func reconnect() { link = UUID() }
 
     /// A start that was waiting and then failed, for example an odometer read that timed out.
     func failStarting() { awaitingMileage = false }
@@ -88,7 +93,7 @@ private final class RelayStub: URLProtocol, @unchecked Sendable {
 @MainActor
 final class TripGuideTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_797_000_000)
-    private let domino = Spot(lat: 40.7146, lon: -73.9681)
+    private var origin: Spot { Spot(lat: bedford.lat - 0.0045, lon: bedford.lon) }
     private let bedford = Spot(lat: 40.717304, lon: -73.956872)
     private let union = Spot(lat: 40.734673, lon: -73.989951)
     private let park = Spot(lat: 40.7536, lon: -73.9832)
@@ -104,7 +109,7 @@ final class TripGuideTests: XCTestCase {
     /// Skate to Bedford Av, L to Union Sq, skate to Bryant Park.
     private func mixed(_ live: LiveTransit = LiveTransit(), id: String = "skate/L", ride: TransitRide? = nil) -> TripOption {
         TripOption(id: id, kind: .transit, draft: Itinerary(steps: [
-            .move(TransitMove(from: domino, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 0, station: 2)),
+            .move(TransitMove(from: origin, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 0, station: 2)),
             .ride(ride ?? lRide),
             .move(TransitMove(from: union, to: park, toward: "", miles: 1.5, minutes: 0, station: 2))
         ], extraFares: 0)).timed(rider, mode: nil, live: live, at: now)
@@ -125,7 +130,7 @@ final class TripGuideTests: XCTestCase {
     }
     private var walking: TripOption {
         TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [
-            .move(TransitMove(from: domino, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 0, station: 2, walking: true)),
+            .move(TransitMove(from: origin, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 0, station: 2, walking: true)),
             .ride(lRide),
             .move(TransitMove(from: union, to: park, toward: "", miles: 1.5, minutes: 0, station: 2, walking: true))
         ], extraFares: 0)).timed(rider, mode: nil, live: LiveTransit(), at: now)
@@ -172,9 +177,11 @@ final class TripGuideTests: XCTestCase {
         var buses = LiveTransit()
         let bus = TransitRide(route: "B62", toward: "LIC", from: stop("301", "Bedford", bedford, bus: true), to: stop("302", "X", union, bus: true),
                               path: [bedford, union], scheduledWait: 6, scheduled: 12, wait: 6, minutes: 12)
-        buses.buses = ["301": [LiveBus(line: "B62", to: "LIC", at: (now + 600).timeIntervalSince1970),
-                               LiveBus(line: "B32", to: "X", at: (now + 300).timeIntervalSince1970),
-                               LiveBus(line: "B62", to: "LIC", at: (now + 240).timeIntervalSince1970)]]
+        // Each B62 lists the exit among its onward calls, so it vouches for the trip (delta audit R1).
+        let exit: [LiveBus.Onward] = [.init(stop: "302")]
+        buses.set([LiveBus(line: "B62", to: "LIC", at: (now + 600).timeIntervalSince1970, onward: exit),
+                   LiveBus(line: "B32", to: "X", at: (now + 300).timeIntervalSince1970),
+                   LiveBus(line: "B62", to: "LIC", at: (now + 240).timeIntervalSince1970, onward: exit)], stop: "301", fetched: now)
         XCTAssertEqual(buses.departures(for: bus, after: now, now: now), [now + 240, now + 600])
     }
 
@@ -196,12 +203,11 @@ final class TripGuideTests: XCTestCase {
         let scheduled = try XCTUnwrap(TripTiming.plan(mixed(), live: LiveTransit(), now: now))
         XCTAssertFalse(scheduled.board.live)
         XCTAssertNil(scheduled.leaveBy, "No made-up departure without live times")
-        XCTAssertEqual(scheduled.board.every, 6, "Ten trains an hour: a 4-minute wait is 3 minutes plus 1 to board")
-        XCTAssertEqual(TripGuideView.departures(scheduled.board, ride: lRide, now: now), "About every 6 min")
-        XCTAssertEqual(TripGuideView.departures(TripTiming.Board(departures: [now + 120, now + 540, now + 900], every: 8), ride: lRide, now: now),
+        XCTAssertNil(TripGuideView.departures(scheduled.board, ride: lRide, now: now), "No frequency made up from one wait (delta audit R1)")
+        XCTAssertEqual(TripGuideView.departures(TripTiming.Board(departures: [now + 120, now + 540, now + 900]), ride: lRide, now: now),
                        "Next in 2, 9, 15 min")
         XCTAssertNil(TripTiming.plan(TripOption(id: "skate", kind: .skate, draft: Itinerary(steps: [
-            .move(TransitMove(from: domino, to: park, toward: "", miles: 3, minutes: 0))
+            .move(TransitMove(from: origin, to: park, toward: "", miles: 3, minutes: 0))
         ], extraFares: 0)), live: feed, now: now), "Nothing to catch on a skate")
     }
 
@@ -209,7 +215,7 @@ final class TripGuideTests: XCTestCase {
         let change = TransitRide(route: "6", toward: "Pelham Bay", from: stop("635", "14 St-Union Sq", union), to: stop("631", "Grand Central", park),
                                  path: [union, park], scheduledWait: 3, scheduled: 7, wait: 3, minutes: 7)
         let option = TripOption(id: "x", kind: .transit, draft: Itinerary(steps: [
-            .move(TransitMove(from: domino, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 3, station: 2)),
+            .move(TransitMove(from: origin, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 3, station: 2)),
             .ride(lRide),
             .move(TransitMove(from: union, to: union, toward: "14 St-Union Sq", miles: 0, minutes: 0, station: 3, inStation: true)),
             .ride(change),
@@ -231,8 +237,8 @@ final class TripGuideTests: XCTestCase {
         let trip = guide(rides: rides)
         trip.begin()
         XCTAssertEqual(trip.index, 0)
-        trip.ingest(fix(domino))
-        XCTAssertEqual(trip.index, 0, "Still at start")
+        trip.ingest(fix(origin))
+        XCTAssertEqual(trip.index, 0, "Still at origin")
         trip.ingest(fix(bedford, accuracy: 300))
         XCTAssertEqual(trip.index, 0, "A fix that could be blocks away says nothing")
         trip.ingest(fix(bedford, age: 120))
@@ -245,8 +251,10 @@ final class TripGuideTests: XCTestCase {
         XCTAssertEqual(trip.index, 2, "Out near the stop to get off at")
         XCTAssertTrue(trip.offersSkate, "A guess, so the ride waits for a tap")
         trip.ingest(fix(Spot(lat: park.lat - 0.0003, lon: park.lon)))
+        XCTAssertEqual(trip.state, .active, "The destination is the trip monitor's one rule, not this radius")
+        trip.reachedDestination()
         XCTAssertEqual(trip.state, .arrived)
-        trip.ingest(fix(domino))
+        trip.ingest(fix(origin))
         XCTAssertEqual(trip.state, .arrived, "Nothing moves after arrival")
     }
 
@@ -268,6 +276,124 @@ final class TripGuideTests: XCTestCase {
                        "At the entrance, the stairs are still ahead")
         XCTAssertEqual(TripTiming.minutesLeft(on: first, fix: fix(bedford, age: 600), started: now, now: now), first.minutes + first.stairs,
                        accuracy: 0.001, "A fix from ten minutes ago says nothing about now")
+    }
+
+    // MARK: Release20-Bluetooth M1 and L5
+
+    /// Walk to the board, then skate: two moves, no train.
+    private var walkThenSkate: TripOption {
+        TripOption(id: "walk/skate", kind: .skate, draft: Itinerary(steps: [
+            .move(TransitMove(from: origin, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 8, walking: true)),
+            .move(TransitMove(from: bedford, to: park, toward: "", miles: 2.5, minutes: 14))
+        ], extraFares: 0))
+    }
+
+    /// L5: location alone never starts a ride. Reaching the skate leg offers Start skating; the tap starts it.
+    func testLocationOffersTheRideAndOnlyATapStartsIt() {
+        let rides = FakeRides()
+        let trip = guide(walkThenSkate, rides: rides)
+        trip.begin()
+        trip.ingest(fix(bedford))
+        XCTAssertEqual(trip.index, 1)
+        XCTAssertTrue(rides.boundaries.isEmpty, "No ride from a location fix")
+        XCTAssertTrue(trip.offersSkate)
+        trip.startSkating()
+        XCTAssertEqual(rides.boundaries, [.start])
+    }
+
+    /// L5: a start held for a finish still waiting is dropped if the link changes, so a reconnection never starts a ride.
+    func testAHeldStartIsDroppedAfterAReconnection() {
+        let rides = FakeRides()
+        rides.finishWaits = true
+        let trip = guide(rides: rides)
+        trip.begin()
+        trip.next()
+        trip.next()
+        XCTAssertEqual(rides.boundaries, [.start, .finish], "Held while the finish waits")
+        rides.reconnect()
+        rides.finishFinishing()
+        trip.sync()
+        XCTAssertEqual(rides.boundaries, [.start, .finish], "A new link: no start without a tap")
+        XCTAssertTrue(trip.offersSkate, "One tap away")
+    }
+
+    /// L5: and it expires. A finish that lands minutes later doesn't start a ride either.
+    func testAHeldStartExpires() {
+        let rides = FakeRides()
+        rides.finishWaits = true
+        var time = now
+        let trip = guide(rides: rides, clock: { time })
+        trip.begin()
+        trip.next()
+        trip.next()
+        time += 11
+        rides.finishFinishing()
+        trip.sync()
+        XCTAssertEqual(rides.boundaries, [.start, .finish], "Too late to count as the tap")
+        XCTAssertTrue(trip.offersSkate)
+    }
+
+    /// M1: with the phone locked, the wide station radius doesn't end the recording. The step moves on and the trip
+    /// offers End ride instead. In the foreground, as before, it ends.
+    func testAStationRadiusInTheBackgroundOffersToEndTheRide() {
+        let rides = FakeRides()
+        let trip = guide(rides: rides)
+        trip.begin()
+        trip.foreground = false
+        trip.ingest(fix(Spot(lat: bedford.lat + 0.0005, lon: bedford.lon)))
+        XCTAssertEqual(trip.index, 1, "Guidance moves on")
+        XCTAssertEqual(rides.boundaries, [.start], "The ride keeps recording")
+        XCTAssertTrue(trip.offersFinish)
+        trip.endRide()
+        XCTAssertEqual(rides.boundaries, [.start, .finish], "Ended by the tap")
+        XCTAssertFalse(trip.offersFinish)
+
+        let shown = FakeRides()
+        let front = guide(rides: shown)
+        front.begin()
+        front.ingest(fix(Spot(lat: bedford.lat + 0.0005, lon: bedford.lon)))
+        XCTAssertEqual(shown.boundaries, [.start, .finish], "On screen, boarding ends the skate")
+    }
+
+    /// M1 through the real board session on its demo link: the recording outlives a background station radius and
+    /// ends only on End ride.
+    func testTheBoardSessionKeepsRecordingThroughABackgroundStationRadius() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let session = BoardSession(defaults: store)
+        session.preview()
+        // The demo ride starts an hour back, so its miles pass the speed check.
+        session.clock = { .now.addingTimeInterval(-3600) }
+        let trip = TripGuide(option: mixed(), alternatives: [], destination: "Bryant Park", live: LiveTransit(),
+                             control: session, source: NoLiveTimes(), clock: { [now] in now })
+        trip.begin()
+        session.clock = { .now }
+        let ride = try XCTUnwrap(session.active, "The skate leg records")
+        XCTAssertEqual(session.active?.tripID, trip.id)
+
+        trip.foreground = false
+        trip.ingest(fix(Spot(lat: bedford.lat + 0.0005, lon: bedford.lon)))
+        XCTAssertEqual(trip.index, 1)
+        XCTAssertEqual(session.active?.id, ride.id, "Still recording")
+        XCTAssertTrue(trip.offersFinish)
+        trip.endRide()
+        XCTAssertNil(session.active)
+        XCTAssertFalse(trip.offersFinish)
+    }
+
+    func testArrivingOnItsOwnInTheBackgroundLeavesTheRideToTheRider() {
+        let rides = FakeRides()
+        let trip = guide(walkThenSkate, rides: rides)
+        trip.begin()
+        trip.next()
+        XCTAssertEqual(rides.boundaries, [.start], "A tap starts the skate")
+        trip.foreground = false
+        trip.reachedDestination()
+        XCTAssertEqual(trip.state, .arrived)
+        XCTAssertEqual(rides.boundaries, [.start], "Not ended from the background")
+        XCTAssertTrue(trip.offersFinish)
+        XCTAssertTrue(trip.recording)
     }
 
     // MARK: Tracking
@@ -372,7 +498,7 @@ final class TripGuideTests: XCTestCase {
     func testAnotherWayCanBeChosenBeforeBoarding() {
         let rides = FakeRides()
         let walk = TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [
-            .move(TransitMove(from: domino, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 0, station: 2, walking: true)),
+            .move(TransitMove(from: origin, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 0, station: 2, walking: true)),
             .ride(lRide),
             .move(TransitMove(from: union, to: park, toward: "", miles: 1.5, minutes: 0, station: 2, walking: true))
         ], extraFares: 0)).timed(rider, mode: nil, live: LiveTransit(), at: now)
@@ -435,7 +561,7 @@ final class TripGuideTests: XCTestCase {
     func testAWalkingTripKeepsNoRecord() {
         let rides = FakeRides()
         let walk = TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [
-            .move(TransitMove(from: domino, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 0, station: 2, walking: true)),
+            .move(TransitMove(from: origin, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 0, station: 2, walking: true)),
             .ride(lRide),
             .move(TransitMove(from: union, to: park, toward: "", miles: 1.5, minutes: 0, station: 2, walking: true))
         ], extraFares: 0)).timed(rider, mode: nil, live: LiveTransit(), at: now)
@@ -450,7 +576,7 @@ final class TripGuideTests: XCTestCase {
     // MARK: Departures
 
     func testTheCountdownListsOnlyTheChosenTrainsRoute() {
-        // From the same two stops, the local leaves sooner but the express arrives first.
+        // Audit M10: from the same two stops, the local leaves sooner but the express arrives first.
         let local = TransitRide(route: "6", toward: "Brooklyn Bridge", from: stop("L08", "Bedford Av", bedford),
                                 to: stop("L03", "14 St-Union Sq", union), path: [bedford, union], scheduledWait: 4, scheduled: 12, wait: 4, minutes: 12)
         let feed = live([train("6", [("L08", 8), ("L03", 24)]), train("6X", [("L08", 12), ("L03", 20)])], feed: "gtfs")
@@ -536,6 +662,150 @@ final class TripGuideTests: XCTestCase {
         XCTAssertFalse(fetched)
     }
 
+    // MARK: Missed connection
+
+    /// A trip aimed at the L leaving Bedford Av in 9 minutes (trip T1), checked again 10 minutes later with `later`.
+    /// `at` is where the rider is then: by default still skating toward the station.
+    private func missedTrip(_ later: LiveTransit, rides: FakeRides, at spot: Spot? = nil, located: Bool = true) async -> TripGuide {
+        var time = now
+        var first = train("L", [("L08", 9), ("L03", 18)])
+        first.trip = "T1"
+        let trip = TripGuide(option: mixed(), alternatives: [], destination: "Bryant Park", live: live([first]), control: rides,
+                             source: FixedLive(live: later), clock: { time })
+        trip.begin()
+        XCTAssertEqual(trip.aim, TripGuide.Aim(leg: 1, departs: now + 540, trip: "T1"))
+        XCTAssertNil(trip.missed(now: now + 300), "Still on time")
+        time = now + 600
+        await trip.refresh()
+        if located { trip.ingest(fix(spot ?? approaching, age: -590)) }
+        return trip
+    }
+    /// A fifth of the way from origin to Bedford Av, about 400 m short of it.
+    private var approaching: Spot { Spot(lat: origin.lat + (bedford.lat - origin.lat) * 0.2, lon: origin.lon + (bedford.lon - origin.lon) * 0.2) }
+    private func train(_ route: String, _ calls: [(String, Double)], trip: String) -> LiveTrain {
+        var train = train(route, calls)
+        train.trip = trip
+        return train
+    }
+
+    func testAMissedTrainIsReportedWithTheRestOfTheTrip() async throws {
+        let rides = FakeRides()
+        let trip = await missedTrip(live([train("L", [("L08", 20), ("L03", 29)])], age: -600), rides: rides)
+        XCTAssertEqual(trip.missed(now: now + 600), lRide)
+        let rest = try XCTUnwrap(trip.recovery)
+        XCTAssertEqual(rest.from.id, "L08")
+        XCTAssertEqual(rest.to, park)
+        XCTAssertEqual(rides.boundaries, [.start], "The skate keeps recording and nothing else is asked of the board")
+        XCTAssertTrue(trip.recording)
+
+        trip.next()
+        XCTAssertNil(trip.missed(now: now + 600), "On the platform, the warning goes")
+        XCTAssertNil(trip.aim)
+    }
+
+    func testALateTrainIsNotMissed() async {
+        let trip = await missedTrip(live([train("L", [("L08", 11), ("L03", 20)])], age: -600), rides: FakeRides())
+        XCTAssertNil(trip.missed(now: now + 600), "A train two minutes after the one aimed for")
+    }
+
+    func testATrainRunningFiveMinutesLateIsNotMissed() async {
+        let later = live([train("L", [("L08", 14), ("L03", 23)], trip: "T1"), train("L", [("L08", 20), ("L03", 29)], trip: "T2")], age: -600)
+        let trip = await missedTrip(later, rides: FakeRides())
+        XCTAssertNil(trip.missed(now: now + 600), "T1 is still due at Bedford Av")
+        let gone = await missedTrip(live([train("L", [("L08", 20), ("L03", 29)], trip: "T2")], age: -600), rides: FakeRides())
+        XCTAssertNotNil(gone.missed(now: now + 600), "T1 has left the feed")
+    }
+
+    /// The rider may have caught it without tapping. Only a recent, accurate fix short of the station says otherwise.
+    func testARiderWhoMayBeAboardIsNotWarned() async {
+        let later = live([train("L", [("L08", 20), ("L03", 29)], trip: "T2")], age: -600)
+        let onTheLine = Spot(lat: bedford.lat + (union.lat - bedford.lat) * 0.4, lon: bedford.lon + (union.lon - bedford.lon) * 0.4)
+        let aboard = await missedTrip(later, rides: FakeRides(), at: onTheLine)
+        XCTAssertNil(aboard.missed(now: now + 600), "Under the river toward Union Sq")
+        let platform = await missedTrip(later, rides: FakeRides(), at: bedford)
+        XCTAssertNil(platform.missed(now: now + 600), "At the station, the train may be the one the rider is on")
+        let approaching = await missedTrip(later, rides: FakeRides())
+        XCTAssertNotNil(approaching.missed(now: now + 600))
+        XCTAssertNil(approaching.missed(now: now + 780), "Three minutes on, the fix is too old to tell")
+    }
+
+    /// The warning alone changes nothing. Only the rider's tap hands the rest of the trip to Maps, by transit from the
+    /// missed stop, through the same handoff as any leg; a failed open stays in Coast. The recording carries on.
+    func testAMissedTrainOpensTheRestInMapsOnlyWhenAsked() async throws {
+        let rides = FakeRides()
+        let trip = await missedTrip(live([train("L", [("L08", 20), ("L03", 29)])], age: -600), rides: rides)
+        let suite = "missed-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let trips = TripSession(location: FakeLocation(), voice: TurnVoice(output: FakeSpeech(), defaults: defaults),
+                                activity: TripActivity(host: FakeTripHost(), ride: nil), watch: FakeWatch(), store: TripStore(url: nil),
+                                defaults: defaults, clock: { [now] in now + 600 })
+        trips.start(trip, routes: [:], navigator: .coast)
+        // The view asks the guide, as it draws the warning; the tap hands over the rest of the trip.
+        XCTAssertNotNil(trip.missed(now: now + 600), "Missed")
+        let offer = try XCTUnwrap(RouteRecovery.rest(trip), "The rest of the trip to offer")
+        XCTAssertEqual(offer.mode, .transit)
+        XCTAssertEqual(offer.from, bedford)
+        XCTAssertEqual(offer.fromName, "Bedford Av")
+        XCTAssertEqual(offer.to, park)
+        XCTAssertEqual(offer.toName, "Bryant Park")
+
+        let opener = FakeOpener()
+        opener.succeeds = false
+        await trips.recoverMissed(opener: opener)
+        XCTAssertEqual(opener.opened, [offer])
+        XCTAssertEqual(trips.navigator, .coast)
+        XCTAssertEqual(trips.status, "Couldn’t open Apple Maps. Stay in Coast.")
+
+        opener.succeeds = true
+        await trips.recoverMissed(opener: opener)
+        XCTAssertEqual(trips.navigator, .apple)
+        XCTAssertEqual(trips.status, "Using Maps · Coast turns paused")
+        XCTAssertEqual(trips.preferred, .coast, "A recovery isn't a new preference")
+        XCTAssertEqual(rides.boundaries, [.start], "The skate keeps recording")
+        XCTAssertTrue(trip.recording)
+        trips.followInCoast()
+        XCTAssertEqual(trips.navigator, .coast, "One tap back to Coast")
+    }
+
+    func testNoFixNoWarning() async {
+        let trip = await missedTrip(live([train("L", [("L08", 20), ("L03", 29)])], age: -600), rides: FakeRides(), located: false)
+        XCTAssertNil(trip.missed(now: now + 600), "Without a location there is no telling where the rider is")
+    }
+
+    func testAStaleFeedCannotSayATrainWasMissed() async {
+        let trip = await missedTrip(live([train("L", [("L08", 20), ("L03", 29)])]), rides: FakeRides())
+        XCTAssertNil(trip.missed(now: now + 600), "Ten minutes old")
+    }
+
+    func testOldBusVisitsCannotSayABusWasMissed() async {
+        let bus = TransitRide(route: "B62", toward: "LIC", from: stop("301", "Bedford", bedford, bus: true), to: stop("302", "X", union, bus: true),
+                              path: [bedford, union], scheduledWait: 6, scheduled: 12, wait: 6, minutes: 12)
+        func visits(_ minutes: Double, fetched: Date) -> LiveTransit {
+            var live = LiveTransit()
+            live.set([LiveBus(line: "B62", to: "LIC", at: (now + minutes * 60).timeIntervalSince1970, onward: [.init(stop: "302")])],
+                     stop: "301", fetched: fetched)
+            return live
+        }
+        var time = now
+        let trip = TripGuide(option: mixed(ride: bus), alternatives: [], destination: "Bryant Park", live: visits(9, fetched: now),
+                             control: FakeRides(), source: FixedLive(live: visits(25, fetched: now + 590)), clock: { time })
+        trip.begin()
+        XCTAssertEqual(trip.aim, TripGuide.Aim(leg: 1, departs: now + 540))
+        time = now + 600
+        trip.ingest(fix(approaching, age: -590))
+        XCTAssertNil(trip.missed(now: now + 600), "Visits fetched ten minutes ago")
+        await trip.refresh()
+        XCTAssertNotNil(trip.missed(now: now + 600), "A fresh list without the 9-minute bus")
+    }
+
+    func testScheduleTimesGiveNoAim() {
+        let trip = guide(rides: FakeRides())
+        trip.begin()
+        XCTAssertNil(trip.aim)
+        XCTAssertNil(trip.missed(now: now + 3600))
+    }
+
     // MARK: Saved rides
 
     func testOldRidesAndSettingsDecodeWithoutTrips() throws {
@@ -589,44 +859,49 @@ final class TripGuideTests: XCTestCase {
         XCTAssertEqual(open.text(Preferences()), "Trip to Grand Central: 1 skate leg, 0.5 mi", "No door-to-door time for a trip that never ended")
     }
 
-    // MARK: Regressions
+    // MARK: Build 17 fixes
 
-    /// Hosts the view modifier TripGuideView uses, as the full-screen cover would, and lets SwiftUI lay it out.
-    private func present(_ trip: TripGuide, _ rides: FakeRides) throws -> UIWindow {
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        let state = TripSessionSync.State(ride: rides.recording?.id, awaiting: rides.awaitingMileage, connected: rides.connected)
-        window.rootViewController = UIHostingController(rootView: Color.clear.modifier(TripSessionSync(guide: trip, state: state)))
-        window.makeKeyAndVisible()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-        return window
+    /// Follows the trip as the app does. No view: the session reconciles with the board itself.
+    private func follow(_ trip: TripGuide) throws -> TripSession {
+        let suite = "follow-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let trips = TripSession(location: FakeLocation(), voice: TurnVoice(output: FakeSpeech(), defaults: defaults),
+                                activity: TripActivity(host: FakeTripHost(), ride: nil), watch: FakeWatch(), store: TripStore(url: nil),
+                                defaults: defaults, clock: { [now] in now })
+        trips.start(trip, routes: [:], navigator: .coast)
+        return trips
     }
 
-    /// M5: the start lands between `begin()` and the cover's first frame, then nothing changes.
-    func testAStartThatLandsBeforeTheTripViewAppearsIsTagged() throws {
+    private func settle(_ done: () -> Bool) async {
+        for _ in 0..<200 where !done() { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    /// M5: the start lands right after `begin()`, before any trip screen, then nothing changes.
+    func testAStartThatLandsBeforeTheTripViewAppearsIsTagged() async throws {
         let rides = FakeRides()
         rides.start = .waits
         let trip = guide(rides: rides)
-        trip.begin()
+        let trips = try follow(trip)
         rides.finishStarting()
-        let window = try present(trip, rides)
-        defer { window.isHidden = true }
-        XCTAssertTrue(trip.recording, "The first appearance tags the ride")
+        await settle { trip.recording }
+        XCTAssertTrue(trip.recording, "The trip tags the ride")
         XCTAssertEqual(rides.tagged.count, 1)
         XCTAssertFalse(trip.starting)
-        trip.next()
+        trips.next()
         XCTAssertEqual(rides.boundaries, [.start, .finish], "So boarding ends it")
 
         let failing = FakeRides()
         failing.start = .waits
         let other = guide(rides: failing)
-        other.begin()
+        let second = try follow(other)
         failing.failStarting()
-        let second = try present(other, failing)
-        defer { second.isHidden = true }
-        XCTAssertEqual(other.notice, TripGuide.didNotStart, "A failure before the first frame is shown too")
+        await settle { other.notice != nil }
+        XCTAssertEqual(other.notice, TripGuide.didNotStart, "A failure is shown too")
         XCTAssertTrue(other.offersSkate)
         XCTAssertFalse(other.starting)
+        second.close()
+        trips.close()
     }
 
     /// M6: an offer, notice or held start belongs to the leg it was made for.
@@ -674,7 +949,7 @@ final class TripGuideTests: XCTestCase {
         let change = TransitRide(route: "6", toward: "Pelham Bay", from: stop("635", "14 St-Union Sq", union), to: stop("631", "Grand Central", park),
                                  path: [union, park], scheduledWait: 3, scheduled: 7, wait: 3, minutes: 7)
         let option = TripOption(id: "x", kind: .transit, draft: Itinerary(steps: [
-            .move(TransitMove(from: domino, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 3, station: 2)),
+            .move(TransitMove(from: origin, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 3, station: 2)),
             .ride(lRide),
             .move(TransitMove(from: union, to: union, toward: "14 St-Union Sq", miles: 0, minutes: 0, station: 3, inStation: true)),
             .ride(change),
@@ -700,16 +975,19 @@ final class TripGuideTests: XCTestCase {
                        "The train's clock counts the wait too")
     }
 
-    /// N4: the scheduled frequency is the real gap between trains.
-    func testScheduledFrequencyIsTheHeadway() {
-        XCTAssertEqual(TripTiming.every(lRide), 6, "Ten trains an hour")
-        let bus = TransitRide(route: "B62", toward: "Downtown Brooklyn", from: stop("1", "Bedford Av", bedford, bus: true),
-                              to: stop("2", "Union Sq", union, bus: true), path: [bedford, union],
-                              scheduledWait: 30.0 / 4 + 0.5, scheduled: 20, wait: 8, minutes: 20)
-        XCTAssertEqual(TripTiming.every(bus), 15, "Four buses an hour")
-        let frequent = TransitRide(route: "L", toward: "8 Av", from: stop("L08", "Bedford Av", bedford), to: stop("L03", "Union Sq", union),
-                                   path: [bedford, union], scheduledWait: 30.0 / 30 + 1, scheduled: 9, wait: 2, minutes: 9)
-        XCTAssertEqual(TripTiming.every(frequent), 2)
+    /// Delta audit R1, replacing N4's frequency: one wait says nothing about the gap between trains, so none is
+    /// shown. Without live times the timetable's own run is shown while it can still be caught, and nothing after.
+    func testScheduledTimesShowTheTimetableRunOrNothing() {
+        var ride = lRide
+        ride.scheduledDeparts = now + 600
+        ride.scheduledArrives = now + 1140
+        let catchable = TripTiming.board(for: ride, live: LiveTransit(), reaching: now + 300, now: now)
+        XCTAssertEqual(TripGuideView.departures(catchable, ride: ride, now: now),
+                       "Timetable: leaves \((now + 600).formatted(date: .omitted, time: .shortened))")
+        let missed = TripTiming.board(for: ride, live: LiveTransit(), reaching: now + 590, now: now)
+        XCTAssertNil(TripGuideView.departures(missed, ride: ride, now: now), "Missed: no time is claimed")
+        let unknown = TripTiming.board(for: lRide, live: LiveTransit(), reaching: now, now: now)
+        XCTAssertNil(TripGuideView.departures(unknown, ride: lRide, now: now), "No run, no made-up frequency")
     }
 
     /// N5: the door-to-door time is fixed at arrival, and a late first ride keeps it.
@@ -745,7 +1023,7 @@ final class TripGuideTests: XCTestCase {
                               to: stop("2", "Union Sq", union, bus: true), path: [bedford, union],
                               scheduledWait: 8, scheduled: 20, wait: 8, minutes: 20)
         let option = TripOption(id: "bus", kind: .transit, draft: Itinerary(steps: [
-            .move(TransitMove(from: domino, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 0)),
+            .move(TransitMove(from: origin, to: bedford, toward: "Bedford Av", miles: 0.4, minutes: 0)),
             .ride(bus),
             .move(TransitMove(from: union, to: park, toward: "", miles: 1.5, minutes: 0))
         ], extraFares: 0)).timed(rider, mode: nil, live: LiveTransit(), at: now)
@@ -780,5 +1058,36 @@ final class TripGuideTests: XCTestCase {
         XCTAssertEqual(relaunched.prefs.trips?.map(\.destination), ["Home"])
         relaunched.deleteRide(second.id)
         XCTAssertEqual(BoardSession(defaults: defaults).prefs.trips ?? [], [], "Gone after another relaunch too")
+    }
+}
+
+extension TripGuideTests {
+    /// TrafficTiming-Confirmed T4: two skate legs with a train between bind two rides, each to its own leg.
+    func testEachSkateLegsRideIsBoundToItsLeg() {
+        let rides = FakeRides()
+        let trip = guide(rides: rides)
+        var bound: [(ride: UUID, option: String, leg: Int)] = []
+        trip.claimed = { bound.append(($0, $1, $2)) }
+        trip.begin()
+        trip.next()
+        trip.next()
+        trip.next()
+        XCTAssertEqual(bound.map(\.leg), [0, 1])
+        XCTAssertEqual(bound.map(\.ride), trip.rides)
+        XCTAssertEqual(Set(bound.map(\.option)), ["skate/L"])
+    }
+
+    /// A ride that carries on onto another way is reported under that way, so the plan stops comparing it with the
+    /// first way's leg.
+    func testSwitchingWaysMovesTheRideToTheNewWay() {
+        let rides = FakeRides()
+        let other = mixed(id: "skate/L2")
+        let trip = guide(rides: rides, alternatives: [other])
+        var bound: [(ride: UUID, option: String, leg: Int)] = []
+        trip.claimed = { bound.append(($0, $1, $2)) }
+        trip.begin()
+        trip.choose(other)
+        XCTAssertEqual(bound.map(\.option), ["skate/L", "skate/L2"])
+        XCTAssertEqual(Set(bound.map(\.ride)).count, 1, "The same ride")
     }
 }

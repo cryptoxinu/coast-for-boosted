@@ -82,10 +82,9 @@ struct WheelSettings: View {
 
     private var calibration: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Stepper("First estimate, \(p.number(p.baseline)) \(p.unit)", value: $session.prefs.baseline, in: 1...25, step: 0.5)
             LabeledContent("Distance adjustment", value: String(format: "%+.2f%%", (current.calibration - 1) * 100))
             if current.calibration != 1 {
-                Button("Reset") { session.prefs.setup.calibration = 1 }
+                Button("Reset") { session.prefs.setup.calibration = 1 }.accessibilityLabel("Reset distance adjustment")
             }
             CalibrationCard(session: session)
             // The manual form for a measured course. GPS suggestions above are the everyday path.

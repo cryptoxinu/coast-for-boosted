@@ -11,7 +11,12 @@ struct Dashboard: View {
     @State private var lightChange: LightChange?
     @State private var unlock: UUID?
     /// "Rain likely within the hour." after Start ride. Never blocks the ride.
-    @State private var weatherNote: StartWeather.Note?
+    @State private var weatherNote: RideWeatherNote?
+    /// The ride Board's own Start ride began, whose weather note Board shows once.
+    @State private var noteRide: UUID?
+    /// The day the schedule warning was last tapped away. It comes back the next day.
+    @AppStorage("scheduleWarningHidden") private var scheduleWarningHidden = ""
+    private static var today: String { Date.now.formatted(.iso8601.year().month().day()) }
     @State private var weatherGate = StartWeatherGate()
     /// Counts touch-and-holds on the Beams tile, for its haptic.
     @State private var beamsHolds = 0
@@ -51,6 +56,15 @@ struct Dashboard: View {
                         .background(.ultraThinMaterial)
                         .accessibilityIdentifier("notice")
                 }
+                if let warning = ScheduleStatus.shared.warning, scheduleWarningHidden != Self.today {
+                    Button { scheduleWarningHidden = Self.today } label: {
+                        Label(warning.text, systemImage: "tram.fill").font(.footnote.weight(.medium))
+                            .padding(.horizontal, 16).padding(.vertical, 8).frame(maxWidth: .infinity)
+                            .background(.ultraThinMaterial)
+                    }
+                    .accessibilityHint("Hides this until tomorrow.")
+                    .accessibilityIdentifier("scheduleWarning")
+                }
                 if let weatherNote {
                     Label(weatherNote.text, systemImage: weatherNote.symbol).font(.subheadline.weight(.semibold)).foregroundStyle(.black)
                         .padding(.horizontal, 16).padding(.vertical, 10).frame(maxWidth: .infinity)
@@ -64,7 +78,7 @@ struct Dashboard: View {
         .sheet(item: $sheet) { item in
             switch item {
             case .speed: LiveSpeed(session: session)
-            case .guide: PairingGuide(again: session.hold == .pairing, forgetFirst: session.forgetDeviceFirst) {
+            case .guide: PairingGuide(guide: session.pairingSteps) {
                 sheet = nil
                 session.scan()
             }
@@ -86,6 +100,7 @@ struct Dashboard: View {
         }
         .onChange(of: session.active?.id) { startLanded() }
         .onChange(of: session.awaitingMileage) { startLanded() }
+        .onChange(of: session.startNote) { showStartNote() }
         .task(id: weatherNote) {
             guard weatherNote != nil else { return }
             do { try await Task.sleep(for: .seconds(20)) } catch { return }
@@ -101,22 +116,24 @@ struct Dashboard: View {
 
     private var sheetShowsNotice: Bool { sheet == .beams || sheet == .modes }
 
-    /// Checks the weather once the ride started from Board has begun.
+    /// Remembers the ride Board's Start ride began. The session looks up every ride's weather itself.
     private func startLanded() {
-        if let ride = weatherGate.update(ride: session.active?.id, awaiting: session.awaitingMileage) { checkWeather(for: ride) }
+        if let ride = weatherGate.update(ride: session.active?.id, awaiting: session.awaitingMileage) {
+            noteRide = ride
+            showStartNote()
+        }
     }
 
-    /// Plan's recent forecast, or one request for the rider's recent fix. The demo never goes online.
-    /// Shown and spoken only while that ride is still the one recording.
-    private func checkWeather(for ride: UUID) {
-        let demo = session.demo
+    /// The session's note for the ride Board started, once, while that ride is still the one recording.
+    private func showStartNote() {
+        guard let start = session.startNote, start.ride == noteRide, session.active?.id == start.ride else { return }
+        noteRide = nil
+        weatherNote = start.note
         Task {
-            guard let note = await StartWeather.check(fetch: !demo), session.active?.id == ride else { return }
-            weatherNote = note
             // After the ride's own announcement, so VoiceOver doesn't cut one off.
             try? await Task.sleep(for: .seconds(1.5))
-            guard session.active?.id == ride, weatherNote == note else { return }
-            AccessibilityNotification.Announcement(note.text).post()
+            guard session.active?.id == start.ride, weatherNote == start.note else { return }
+            AccessibilityNotification.Announcement(start.note.text).post()
         }
     }
 
@@ -216,7 +233,7 @@ struct Dashboard: View {
                     .accessibilityValue(speed == nil ? "Unavailable" : p.number(speed) + " " + p.speedUnit)
                     if !stacked { Divider().frame(height: 36) }
                     NavigationLink { MileageView(session: session) } label: {
-                        Metric(title: p.appearance.distance.label, amount: p.number(distance), unit: p.unit)
+                        Metric(title: distanceTitle, amount: p.number(distance), unit: p.unit)
                             .frame(minHeight: 44).contentShape(Rectangle())
                     }.accessibilityIdentifier("openMileage")
                     if !stacked { Divider().frame(height: 36) }
@@ -230,11 +247,22 @@ struct Dashboard: View {
             .frame(maxWidth: 300).frame(height: 120)
     }
 
+    private var mileage: Mileage? { session.currentMileage ?? (session.connected ? nil : session.lastMileage) }
+
+    /// The odometer is the controller's own count, so it stays in stock miles. The trip meter is Coast's, in true miles.
     private var distance: Double? {
         switch p.appearance.distance {
-        case .odometer: session.currentMileage?.total ?? (session.connected ? nil : session.lastMileage?.total)
-        case .trip: session.currentMileage?.trip ?? (session.connected ? nil : session.lastMileage?.trip)
+        case .odometer: mileage?.total
+        case .trip: mileage?.shownTrip(on: p.setup)?.miles
         case .recorded: session.recordedMiles
+        }
+    }
+
+    private var distanceTitle: String {
+        switch p.appearance.distance {
+        case .odometer: "Stock odometer"
+        case .trip: mileage?.shownTrip(on: p.setup)?.stock == true ? "Stock trip" : "Trip meter"
+        case .recorded: p.appearance.distance.label
         }
     }
 
@@ -536,6 +564,9 @@ private struct ConnectPanel: View {
                 .accessibilityLabel("Last battery reading")
                 .accessibilityValue("\(last.battery) percent, " + last.date.formatted(.relative(presentation: .named)))
                 .accessibilityIdentifier("lastReading")
+                if let away = session.shownRange, !away.live {
+                    RangeMetric(shown: away, prefs: session.prefs).accessibilityIdentifier("offlineRange")
+                }
             }
             if !session.nearby.isEmpty { boards }
             actions

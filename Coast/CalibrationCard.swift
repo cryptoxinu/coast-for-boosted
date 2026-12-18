@@ -6,9 +6,7 @@ struct CalibrationCard: View {
     @State private var confirm = false
     private var p: Preferences { session.prefs }
 
-    private var suggestion: CalibrationSuggestion? {
-        CalibrationAdvisor.suggestion(rides: p.rides, setup: p.setup, since: p.calibrationDismissed)
-    }
+    private var suggestion: CalibrationSuggestion? { session.calibrationSuggestion }
     private var locked: Bool { session.active != nil || session.awaitingMileage }
 
     var body: some View {
@@ -23,7 +21,7 @@ struct CalibrationCard: View {
                     if suggestion.applicable {
                         Button("Apply") { confirm = true }.buttonStyle(.borderedProminent).disabled(locked)
                     }
-                    Button("Dismiss") { session.prefs.calibrationDismissed = .now }.buttonStyle(.bordered)
+                    Button("Dismiss") { session.dismissCalibration() }.buttonStyle(.bordered)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -31,7 +29,7 @@ struct CalibrationCard: View {
             .confirmationDialog("Apply GPS calibration?", isPresented: $confirm, titleVisibility: .visible) {
                 Button("Apply to \(p.setupTitle)") {
                     guard !locked, p.setup.sameParts(as: suggestion.setup) else { return }
-                    session.prefs.apply(suggestion)
+                    session.applyCalibration(suggestion)
                 }
             } message: {
                 Text("Speed and distance change by \(percent(suggestion.change)). Saved rides stay unchanged.")

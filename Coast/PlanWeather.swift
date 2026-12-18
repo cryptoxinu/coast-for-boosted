@@ -5,7 +5,8 @@ struct WeatherHour: Equatable, Sendable {
     let date: Date
     var chance = 0.0
     var millimeters = 0.0
-    var celsius = 20.0
+    /// Nil for a weather station report without a temperature. Never guessed: a ride may keep it as training data.
+    var celsius: Double? = 20
     var windMPH = 0.0
     /// Where the wind comes from, in degrees.
     var windFrom = 0.0
@@ -18,7 +19,7 @@ struct WeatherHour: Equatable, Sendable {
 struct RideWeather: Equatable, Sendable {
     enum Road: Equatable, Sendable { case dry, wet, rain(Date), ice }
     let road: Road
-    /// Rain after arrival, within three hours. It matters for the ride home.
+    /// The first rain after arrival and before midnight in New York. It matters for the ride home.
     let later: Date?
     let celsius: Double?
     let windMPH: Double
@@ -28,34 +29,60 @@ struct RideWeather: Equatable, Sendable {
 
     static func assess(_ hours: [WeatherHour], from start: Date, to end: Date) -> RideWeather? {
         let hours = hours.sorted { $0.date < $1.date }
-        guard let now = hours.last(where: { $0.date <= start }), start.timeIntervalSince(now.date) < 5400 else { return nil }
+        guard let now = hours.last(where: { $0.date <= start }), start.timeIntervalSince(now.date) < 5400,
+              // A forecast that stops before the trip ends can't call it dry.
+              let last = hours.last, last.date.addingTimeInterval(3600) >= end else { return nil }
         func overlaps(_ hour: WeatherHour, _ a: Date, _ b: Date) -> Bool { hour.date < b && hour.date.addingTimeInterval(3600) > a }
         let during = hours.filter { overlaps($0, start, max(end, start.addingTimeInterval(1))) }
         let past = hours.filter { $0.date < now.date }
-        let coldest = during.map(\.celsius).min() ?? now.celsius
+        let coldest = during.compactMap(\.celsius).min() ?? now.celsius
         let recent = past.filter { $0.date > start.addingTimeInterval(-12 * 3600) }
         let road: Road
-        if coldest <= 1, recent.contains(where: \.isWet) || during.contains(where: \.rainLikely) || during.contains(where: \.snow) {
+        if let coldest, coldest <= 1, recent.contains(where: \.isWet) || during.contains(where: \.rainLikely) || during.contains(where: \.snow) {
             road = .ice
         } else if let rain = during.first(where: \.rainLikely) {
             road = .rain(max(rain.date, start))
         } else if past.contains(where: { $0.isWet && $0.date > start.addingTimeInterval(-3 * 3600) }) {
             road = .wet
         } else { road = .dry }
-        let later = hours.first { $0.date >= end && $0.date < end.addingTimeInterval(3 * 3600) && $0.rainLikely }?.date
+        let midnight = TransitMap.calendar.startOfDay(for: end).addingTimeInterval(36 * 3600)
+        let later = hours.first { $0.date >= end && $0.date < TransitMap.calendar.startOfDay(for: midnight) && $0.rainLikely }?.date
         return RideWeather(road: road, later: later, celsius: now.celsius, windMPH: now.windMPH, windFrom: now.windFrom,
                            snow: during.contains { $0.snow && $0.rainLikely })
     }
 
-    /// The "don't skate" banner for a trip starting at `now`. Only for rain, snow or ice during the trip.
+    /// The road where the rider is outside, from `start` to `end`: each stretch judged on its own hours, so rain
+    /// while riding a train is wet streets after it, and rain after arrival is only for the way home. The worst
+    /// stretch counts; the temperature, wind and `later` are the whole trip's.
+    static func assess(_ hours: [WeatherHour], outside: [DateInterval], from start: Date, to end: Date) -> RideWeather? {
+        guard let whole = assess(hours, from: start, to: end) else { return nil }
+        let stretches = outside.compactMap { assess(hours, from: $0.start, to: $0.end) }
+        guard !stretches.isEmpty else { return whole }
+        func rank(_ road: Road) -> Int {
+            switch road {
+            case .ice: 3
+            case .rain: 2
+            case .wet: 1
+            case .dry: 0
+            }
+        }
+        let worst = stretches.max { rank($0.road) < rank($1.road) }!.road
+        return RideWeather(road: worst, later: whole.later, celsius: whole.celsius, windMPH: whole.windMPH, windFrom: whole.windFrom,
+                           snow: stretches.contains(where: \.snow))
+    }
+
+    /// "Rain now." or "Snow from 3 PM." or "Icy streets.", the start of the plan's banner. Nil when dry or only wet.
     func warning(at now: Date) -> String? {
         switch road {
-        case .ice: return "Streets may be icy. Don’t skate. Take transit."
-        case .rain(let date):
-            let when = date <= now.addingTimeInterval(300) ? "now" : "at " + date.formatted(date: .omitted, time: .shortened)
-            return "\(snow ? "Snow" : "Rain") likely \(when). Wet roads are slippery on a board. Consider transit."
+        case .ice: return "Icy streets."
+        case .rain(let date): return "\(snow ? "Snow" : "Rain") \(Self.when(date, now: now))."
         case .wet, .dry: return nil
         }
+    }
+
+    /// "now" within five minutes, otherwise "from 3 PM".
+    static func when(_ date: Date, now: Date) -> String {
+        date <= now.addingTimeInterval(300) ? "now" : "from " + date.formatted(.dateTime.hour())
     }
 
     func headwind(bearing: Double) -> Double { windMPH * cos((windFrom - bearing) * .pi / 180) }
@@ -132,18 +159,30 @@ struct NationalWeather: ForecastSource {
     }
 
     static let host = "api.weather.gov"
+    /// The requests name the rounded start, so nothing about them is cached, in memory or on disk. `BestForecast`
+    /// keeps the answer for 15 minutes in memory instead.
+    static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration)
+    }()
+    let session: URLSession
+
+    init(session: URLSession = NationalWeather.session) { self.session = session }
+
     private static func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(type, from: data)
     }
 
-    private static func fetch(_ url: URL?) async throws -> Data {
-        guard let url, url.scheme == "https", url.host() == host else { throw URLError(.badURL) }
+    private func fetch(_ url: URL?) async throws -> Data {
+        guard let url, url.scheme == "https", url.host() == Self.host else { throw URLError(.badURL) }
         var request = URLRequest(url: url, timeoutInterval: 10)
         // The service asks for a name, and needs nothing personal.
         request.setValue("Coast", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return data
     }
@@ -170,15 +209,15 @@ struct NationalWeather: ForecastSource {
     static func past(_ data: Data) throws -> [WeatherHour] {
         try decode(Observations.self, data).features.map(\.properties).map { item in
             WeatherHour(date: item.timestamp, millimeters: mentions(item.textDescription, wet) ? 1 : 0,
-                        celsius: item.temperature?.value ?? 10, snow: mentions(item.textDescription, frozen))
+                        celsius: item.temperature?.value, snow: mentions(item.textDescription, frozen))
         }
     }
 
     func hours(at spot: Spot, around date: Date) async throws -> ([WeatherHour], WeatherCredit) {
         let place = String(format: "%.2f,%.2f", spot.lat, spot.lon)
-        let points = try await Self.decode(Points.self, Self.fetch(URL(string: "https://\(Self.host)/points/\(place)"))).properties
+        let points = try await Self.decode(Points.self, fetch(URL(string: "https://\(Self.host)/points/\(place)"))).properties
         async let past = try? observed(points.observationStations)
-        let next = try await Self.forecast(Self.fetch(points.forecastHourly))
+        let next = try await Self.forecast(fetch(points.forecastHourly))
         guard let first = next.first else { throw URLError(.cannotParseResponse) }
         // Observations can overlap the first forecast hour. Keep the forecast for that hour.
         let before = (await past ?? []).filter { $0.date < first.date }
@@ -186,9 +225,9 @@ struct NationalWeather: ForecastSource {
     }
 
     private func observed(_ list: URL) async throws -> [WeatherHour] {
-        guard let id = try await Self.decode(Stations.self, Self.fetch(list)).features.first?.properties.stationIdentifier,
+        guard let id = try await Self.decode(Stations.self, fetch(list)).features.first?.properties.stationIdentifier,
               id.allSatisfy({ $0.isLetter || $0.isNumber }) else { return [] }
-        return try await Self.past(Self.fetch(URL(string: "https://\(Self.host)/stations/\(id)/observations?limit=12")))
+        return try await Self.past(fetch(URL(string: "https://\(Self.host)/stations/\(id)/observations?limit=12")))
     }
 }
 
@@ -239,14 +278,32 @@ actor BestForecast: ForecastSource {
     }
 }
 
-/// The inline note Board shows once a ride has started. It never blocks the ride and never asks for anything.
-/// It needs a recent location fix that Core Location already has: then it reuses Plan's forecast if that was
-/// for somewhere near the fix, or makes one forecast request there. No fix, no note. No polling and no
-/// background work.
+/// The weather a ride starts in: its temperature for the range model, and the inline note Board shows. It never
+/// blocks the ride and never asks for anything. It needs a recent location fix that Core Location already has: then
+/// it reuses Plan's forecast if that was for somewhere near the fix, or makes one forecast request there. No fix,
+/// no lookup. No polling. `BoardSession` asks once per ride, whichever way the ride started.
 enum StartWeather {
-    struct Note: Equatable, Sendable {
-        let text: String
-        let symbol: String
+    typealias Note = RideWeatherNote
+
+    /// What `BoardSession` uses. Tests pass their own forecast and fix.
+    struct Source: RideWeatherSource {
+        var forecast: BestForecast = .shared
+        var fix: @MainActor () -> TripFix? = { StartWeather.lastKnownFix() }
+
+        func start(at now: Date, fetch: Bool, from ride: CLLocation?, found: @escaping @MainActor (RideStartWeather?) -> Void) {
+            let forecast = forecast, fix = ride.map(TripFix.init) ?? fix()
+            Task { @MainActor in
+                let weather = await StartWeather.check(fetch: fetch, forecast: forecast, at: now, fix: fix)
+                found(weather.map { RideStartWeather(celsius: $0.celsius, note: StartWeather.note($0)) })
+            }
+        }
+
+        func temperature(from start: Date, to end: Date, at now: Date, found: @escaping @MainActor (Double?) -> Void) {
+            let forecast = forecast, fix = fix()
+            Task { @MainActor in
+                found(await StartWeather.temperature(from: start, to: end, forecast: forecast, at: now, fix: fix))
+            }
+        }
     }
 
     /// A cached fix older than this may be from somewhere the rider left. Apple: check the fix's timestamp.
@@ -256,7 +313,11 @@ enum StartWeather {
 
     /// Rain or snow likely within the hour, or icy streets.
     static func note(_ hours: [WeatherHour], at now: Date) -> Note? {
-        guard let weather = RideWeather.assess(hours, from: now, to: now.addingTimeInterval(3600)) else { return nil }
+        RideWeather.assess(hours, from: now, to: now.addingTimeInterval(3600)).flatMap(note)
+    }
+
+    /// The note for the next hour's weather, if it needs one.
+    static func note(_ weather: RideWeather) -> Note? {
         switch weather.road {
         case .ice: return Note(text: "Streets may be icy.", symbol: "snowflake")
         case .rain: return weather.snow ? Note(text: "Snow likely within the hour.", symbol: "cloud.snow.fill")
@@ -272,23 +333,35 @@ enum StartWeather {
         return fix.spot
     }
 
-    /// The note for Core Location's cached fix.
+    /// The next hour's weather at Core Location's cached fix. Its note warns the rider; its temperature goes with the ride.
     @MainActor
-    static func check(fetch: Bool, forecast: BestForecast = .shared, at now: Date = .now) async -> Note? {
+    static func check(fetch: Bool, forecast: BestForecast = .shared, at now: Date = .now) async -> RideWeather? {
         await check(fetch: fetch, forecast: forecast, at: now, fix: lastKnownFix())
     }
 
     /// Plan's forecast is reused only when the fix places it nearby.
-    static func check(fetch: Bool, forecast: BestForecast, at now: Date, fix: TripFix?) async -> Note? {
+    static func check(fetch: Bool, forecast: BestForecast, at now: Date, fix: TripFix?) async -> RideWeather? {
         guard let spot = spot(fix, at: now) else { return nil }
-        if let hours = await forecast.recent(at: now, near: spot) { return note(hours, at: now) }
-        guard fetch, let hours = try? await forecast.hours(at: spot, around: now).0 else { return nil }
-        return note(hours, at: now)
+        let hours: [WeatherHour]
+        if let recent = await forecast.recent(at: now, near: spot) { hours = recent }
+        else if fetch, let fetched = try? await forecast.hours(at: spot, around: now).0 { hours = fetched }
+        else { return nil }
+        return RideWeather.assess(hours, from: now, to: now.addingTimeInterval(3600))
+    }
+
+    /// The temperature halfway through `start...end` from the forecast Coast already has, for a passive trip. Never
+    /// fetches. With a recent fix, only a forecast for somewhere near it counts.
+    static func temperature(from start: Date, to end: Date, forecast: BestForecast, at now: Date, fix: TripFix?) async -> Double? {
+        guard let hours = await forecast.recent(at: now, near: spot(fix, at: now)) else { return nil }
+        let middle = start.addingTimeInterval(max(0, end.timeIntervalSince(start)) / 2)
+        guard let hour = hours.sorted(by: { $0.date < $1.date }).last(where: { $0.date <= middle }),
+              middle.timeIntervalSince(hour.date) < 5400 else { return nil }
+        return hour.celsius
     }
 
     /// Core Location's cached fix. Reading it doesn't start location services or ask for permission.
     @MainActor
-    private static func lastKnownFix() -> TripFix? {
+    static func lastKnownFix() -> TripFix? {
         let manager = CLLocationManager()
         guard [.authorizedWhenInUse, .authorizedAlways].contains(manager.authorizationStatus), let fix = manager.location else { return nil }
         return TripFix(fix)

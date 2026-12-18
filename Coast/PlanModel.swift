@@ -12,6 +12,10 @@ struct PlannedRoute: Equatable, Sendable {
     let path: [Spot]
     let miles: Double
     let notices: [String]
+    /// Apple had no cycling route, so this is its walking path. It says nothing about bike lanes.
+    var walking = false
+    /// Apple's route with its turns, kept so the leg follows the exact route the rider accepts.
+    var frozen: FrozenRoute?
 }
 
 enum PlanFailure: Error, Equatable {
@@ -30,7 +34,7 @@ enum PlanFailure: Error, Equatable {
         switch self {
         case .offline: "Can’t reach Apple Maps. Check your connection."
         case .noRoute: "No route found."
-        case .busy: "Apple Maps is busy. Try again in a minute."
+        case .busy: "Apple Maps is busy. Try again in a few minutes."
         case .timeout: "Apple Maps took too long. Try again."
         }
     }
@@ -38,7 +42,24 @@ enum PlanFailure: Error, Equatable {
 
 protocol RouteSource: Sendable {
     func routes(from: Spot, to: Spot, walking: Bool) async throws -> [PlannedRoute]
+    /// Routes already fetched between the same points, which cost Apple nothing. Nil when there are none.
+    func saved(from: Spot, to: Spot, walking: Bool) async -> [PlannedRoute]?
     func transitMinutes(from: Spot, to: Spot) async throws -> Double
+
+}
+
+extension RouteSource {
+    func saved(from: Spot, to: Spot, walking: Bool) async -> [PlannedRoute]? { nil }
+}
+
+/// After Apple Maps throttles, Coast's plans ask it for no routes for 10 minutes. Shared by every plan.
+actor MapsPause {
+    static let shared = MapsPause()
+    static let seconds = 600.0
+    private var until = Date.distantPast
+
+    func allows(at now: Date) -> Bool { now >= until }
+    func throttled(at now: Date) { until = max(until, now.addingTimeInterval(Self.seconds)) }
 }
 
 /// Remembers routes between the same two points, so a new plan doesn't repeat requests. Apple limits them.
@@ -55,7 +76,7 @@ private actor RouteMemory {
 /// Apple Maps routes. Cycling directions are the closest match to how a board travels.
 struct AppleRoutes: RouteSource {
     private let memory = RouteMemory()
-    private static func request(_ from: Spot, _ to: Spot, _ type: MKDirectionsTransportType) -> MKDirections.Request {
+    static func request(_ from: Spot, _ to: Spot, _ type: MKDirectionsTransportType) -> MKDirections.Request {
         let request = MKDirections.Request()
         request.source = item(from)
         request.destination = item(to)
@@ -65,6 +86,8 @@ struct AppleRoutes: RouteSource {
     private static func item(_ spot: Spot) -> MKMapItem {
         MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: spot.lat, longitude: spot.lon)))
     }
+
+    func saved(from: Spot, to: Spot, walking: Bool) async -> [PlannedRoute]? { await memory.get(from, to, walking) }
 
     func routes(from: Spot, to: Spot, walking: Bool) async throws -> [PlannedRoute] {
         if let saved = await memory.get(from, to, walking) { return saved }
@@ -80,18 +103,19 @@ struct AppleRoutes: RouteSource {
                 guard PlanFailure(error) == .noRoute else { throw error }
             }
         }
-        return try await calculate(from, to, .walking)
+        return try await calculate(from, to, walking ? .walking : .walkingFallback)
     }
 
-    private func calculate(_ from: Spot, _ to: Spot, _ type: MKDirectionsTransportType) async throws -> [PlannedRoute] {
+    private func calculate(_ from: Spot, _ to: Spot, _ mode: FrozenRoute.Mode) async throws -> [PlannedRoute] {
         try await Self.limited {
-            let request = Self.request(from, to, type)
-            request.requestsAlternateRoutes = type == .cycling
-            // Cycling routes come back labelled .automobile, so transportType can’t be checked here.
+            let request = Self.request(from, to, mode == .cycling ? .cycling : .walking)
+            request.requestsAlternateRoutes = mode == .cycling
+            // Cycling routes come back labelled as car routes, so transportType can’t be checked here.
             return try await MKDirections(request: request).calculate().routes.map { route in
-                let points = UnsafeBufferPointer(start: route.polyline.points(), count: route.polyline.pointCount)
-                return PlannedRoute(path: points.map { Spot(lat: $0.coordinate.latitude, lon: $0.coordinate.longitude) },
-                                    miles: route.distance / 1609.344, notices: route.advisoryNotices)
+                // The turns are copied now, so the route the rider accepts needs no second request.
+                let frozen = FrozenRoute(route, mode: mode)
+                return PlannedRoute(path: frozen.path, miles: route.distance / 1609.344, notices: route.advisoryNotices,
+                                    walking: mode != .cycling, frozen: frozen)
             }
         }
     }
@@ -104,13 +128,9 @@ struct AppleRoutes: RouteSource {
         }
     }
 
-    private static func limited<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask(operation: work)
-            group.addTask { try await Task.sleep(for: .seconds(15)); throw PlanFailure.timeout }
-            defer { group.cancelAll() }
-            return try await group.next()!
-        }
+    /// MapKit's answer, or `PlanFailure.timeout` once `seconds` pass, whether or not MapKit has answered.
+    static func limited<T: Sendable>(seconds: Double = 15, _ work: @escaping @Sendable () async throws -> T) async throws -> T {
+        try await Deadline.race(.seconds(seconds), else: PlanFailure.timeout, work)
     }
 }
 
@@ -210,11 +230,11 @@ struct PlanData: Sendable {
     static func load(_ bundle: Bundle = .main, at date: Date = .now) async -> PlanData {
         await Task.detached(priority: .userInitiated) {
             func file(_ name: String) -> Data? { bundle.url(forResource: name, withExtension: "json").flatMap { try? Data(contentsOf: $0) } }
-            let subway = ScheduleStore.load("PlanSubway", bundle: bundle), bus = ScheduleStore.load("PlanBus", bundle: bundle)
+            let transit = await TransitMap.load(at: date)
             return PlanData(streets: file("PlanStreets").flatMap { try? StreetMap(data: $0) },
                             terrain: file("PlanElevation").flatMap(Terrain.init),
-                            transit: TransitMap(subway: subway, bus: bus, at: date),
-                            subwayExpired: subway?.covers(date) != true, busExpired: bus?.covers(date) != true)
+                            transit: transit,
+                            subwayExpired: transit?.covers(.subway, at: date) != true, busExpired: transit?.covers(.bus, at: date) != true)
         }.value
     }
 }
@@ -228,7 +248,8 @@ struct PlanRider: Equatable, Sendable {
     var modes: [Int]?
     var energy: RangeModel?
     var pace = SkatePace()
-
+    /// The wheels and pulley the pace was learned on. A skate leg's check teaches only its own setup.
+    var setup: Setup?
     /// Ignores when the battery was read, so a repeat of the same level doesn't start a new plan.
     var undated: PlanRider {
         var copy = self
@@ -245,6 +266,14 @@ struct TripWindow: Sendable {
     /// The straight-line skate estimate, the shortest window judged. Seconds.
     let estimate: TimeInterval
 
+    /// Weather where `option` is outside, as timed, and daylight at its start and arrival. An option without timed street legs, such as Apple's, is judged over its whole time.
+    func context(for option: TripOption, at now: Date) -> TripContext {
+        guard !option.outside.isEmpty else { return context(at: now, minutes: option.minutes) }
+        let arrives = now.addingTimeInterval(option.minutes * 60)
+        return TripContext(weather: RideWeather.assess(hours, outside: option.outside, from: now, to: arrives),
+                           dark: Daylight.isDark(now, at: start) || Daylight.isDark(arrives, at: end))
+    }
+
     /// Weather and daylight from `now` until the longest trip arrives, waits and changes included.
     func context(at now: Date, minutes: Double) -> TripContext {
         let length = max(estimate, minutes * 60)
@@ -259,21 +288,32 @@ struct TripPlan: Sendable {
     /// Rougher ones, kept only to say what a shortcut saves.
     private let compared: [TripOption]
     private let window: TripWindow
-    /// Judged over the longest timed option, so the banner and the ice ruling cover the last leg of every trip.
+    /// The outlook over the longest timed option, for the plan as a whole. Each option is judged on its own.
     private(set) var context = TripContext()
+    /// Each option's weather and daylight, from now until it arrives.
+    private(set) var contexts: [String: TripContext] = [:]
+    private(set) var verdicts: [String: TripScore.Verdict] = [:]
     let credit: WeatherCredit?
     let created: Date
     let subwayExpired: Bool
     let busExpired: Bool
+    /// Apple Maps was throttling or paused, so some routes are straight-line guesses or missing.
+    let mapsBusy: Bool
 
     private(set) var options: [TripOption] = []
     private(set) var best: String?
+    /// The quickest option the rider could take, when it isn't `best` and saves at least 2 minutes.
+    private(set) var fastest: String?
     private(set) var reason = ""
+    /// What the hero says about `best`.
+    private(set) var headline = ""
+    /// One line for every other shown option.
+    private(set) var notes: [String: String] = [:]
     private(set) var updated: Date
     private(set) var live = LiveTransit()
 
-    init(detailed: [TripOption], compared: [TripOption], window: TripWindow, credit: WeatherCredit?, created: Date,
-         subwayExpired: Bool, busExpired: Bool) {
+    init(detailed: [TripOption], compared: [TripOption], window: TripWindow,
+         credit: WeatherCredit?, created: Date, subwayExpired: Bool, busExpired: Bool, mapsBusy: Bool = false) {
         self.detailed = detailed
         self.compared = compared
         self.window = window
@@ -282,39 +322,106 @@ struct TripPlan: Sendable {
         self.created = created
         self.subwayExpired = subwayExpired
         self.busExpired = busExpired
+        self.mapsBusy = mapsBusy
         updated = created
     }
 
     var rides: [TransitRide] { (options.isEmpty ? detailed : options).flatMap(\.draft.rides) }
+    var recommended: TripOption? { options.first { $0.id == best } }
+
+    func context(for option: TripOption) -> TripContext { contexts[option.id] ?? context }
+    /// Ruled out by ice or the battery, so the plan shouldn't send the rider off on it.
+    func isBlocked(_ option: TripOption) -> Bool { verdicts[option.id]?.blocker != nil }
+    var smoothest: String? { TripScore.smoothest(options, context(for:)) }
+
+    /// The banner for the selected option, when rain, snow or ice meets it. It names the recommended way.
+    func banner(for option: TripOption) -> String? {
+        guard let weather = context(for: option).weather, let lead = weather.warning(at: updated),
+              let most = options.map(\.skateMinutes).max(), most > 0.5 else { return nil }
+        guard let recommended else { return lead + (weather.road == .ice ? " Don’t skate." : " Skate with care.") }
+        // The recommended way skates less, or arrives before the weather does.
+        let drier = recommended.id != option.id && context(for: recommended).weather.map { $0.warning(at: updated) == nil } == true
+        return recommended.skateMinutes < most || drier ? "\(lead) \(TripScore.mode(recommended)) recommended." : "\(lead) Skate with care."
+    }
 
     /// New battery, mode or train times, with no new routes.
     mutating func update(_ rider: PlanRider, mode: Int?, live: LiveTransit, at now: Date) {
-        let timed = detailed.map { $0.timed(rider, mode: mode, live: live, at: now) }
+        var timed = detailed.map { $0.timed(rider, mode: mode, live: live, at: now) }
+        // Two skate routes: say which is calmer and which is quicker, in the minutes as timed now.
+        if let a = timed.firstIndex(where: { $0.id == "skate" }), let b = timed.firstIndex(where: { $0.id == TripOption.alternateSkate }) {
+            func streets(_ option: TripOption) -> Double { TripScore.streetWeight(option.quality, option.roads) }
+            let (calm, busy) = streets(timed[b]) < streets(timed[a]) ? (b, a) : (a, b)
+            (timed[calm].routeNote, timed[busy].routeNote) = TripScore.routes(calm: timed[calm], busy: timed[busy],
+                                                                              window.context(for: timed[a], at: now), now: now)
+        }
         let others = compared.map { $0.timed(rider, mode: mode, live: live, at: now) }
         context = window.context(at: now, minutes: timed.filter(\.running).map(\.minutes).max() ?? 0)
-        var ranked = TripScore.ranked(timed, context)
-        // Without steps it only helps when Coast found nothing close.
-        if let apple = ranked.first(where: { $0.kind == .apple }),
-           ranked.contains(where: { $0.kind == .transit && $0.minutes < apple.minutes + 5 }) { ranked.removeAll { $0.kind == .apple } }
+        contexts = Dictionary(timed.map { ($0.id, window.context(for: $0, at: now)) }, uniquingKeysWith: { first, _ in first })
+        verdicts = Dictionary(timed.map { ($0.id, TripScore.judge($0, context(for: $0))) }, uniquingKeysWith: { first, _ in first })
+        var ranked = TripScore.ranked(timed, context(for:))
+        // Apple's transit card has no steps, so Coast can't guide it and never recommends it. It is always offered,
+        // beside Coast's best transit way.
+        let apple = ranked.first { $0.kind == .apple }
+        ranked.removeAll { $0.kind == .apple }
+        // A short walk beats carrying the board for a few minutes saved.
+        if let walk = ranked.first(where: { TripScore.isShortWalk($0, among: timed) }), ranked.first?.kind == .skate {
+            ranked.removeAll { $0.id == walk.id }
+            ranked.insert(walk, at: 0)
+        }
+        let winner = ranked.first
+        fastest = Self.fastest(timed, best: winner, verdicts: verdicts)
         // Keep the skate even when it's ruled out, so the rider can see why.
         let skate = timed.filter { option in option.kind == .skate && !ranked.contains { $0.id == option.id } }
-        options = Self.distinct(ranked) + skate
-        best = ranked.first?.id
-        reason = ranked.first.map { TripScore.reason($0, among: options + others, context) }
-            ?? (context.weather?.road == .ice ? "Streets may be icy. Don’t skate." : "Not enough battery to skate there.")
+        var shown = Self.distinct(ranked, keeping: Set([winner?.id, fastest].compactMap { $0 }))
+        if let apple { shown.insert(apple, at: shown.firstIndex { $0.kind == .transit }.map { $0 + 1 } ?? shown.endIndex) }
+        options = shown + skate
+        best = winner?.id
+        let stuck = skate.isEmpty ? "Transit directions are in Apple Maps."
+            : skate.first.map { context(for: $0) }?.weather?.road == .ice ? "Streets may be icy. Don’t skate." : "Not enough battery to skate there."
+        reason = winner.map { TripScore.reason($0, among: options + others, context(for:)) } ?? stuck
+        notes = [:]
+        headline = reason
+        if let winner, let won = verdicts[winner.id] {
+            for option in options where option.id != winner.id {
+                notes[option.id] = TripScore.note(option, verdicts[option.id] ?? .init(), best: winner, won, fastest: option.id == fastest, now: now)
+            }
+            if !TripScore.isShortWalk(winner, among: timed), let quick = options.first(where: { $0.id == fastest }), let verdict = verdicts[quick.id],
+               let text = TripScore.headline(winner, won, fastest: quick, verdict, now: now) { headline = text }
+        }
         updated = now
         self.live = live
     }
 
     func shortcut(_ option: TripOption) -> String? { TripScore.shortcut(option, among: detailed.isEmpty ? [] : options + compared) }
 
-    /// Live times can turn two options into the same trains. Show the better one, and four in all.
-    private static func distinct(_ ranked: [TripOption]) -> [TripOption] {
+    /// The quickest option that isn't ruled out by ice or the battery, Apple's excepted, when it beats `best` by 2 shown minutes.
+    private static func fastest(_ options: [TripOption], best: TripOption?, verdicts: [String: TripScore.Verdict]) -> String? {
+        guard let best else { return nil }
+        let quickest = options.filter { $0.running && $0.kind != .apple && verdicts[$0.id]?.blocker == nil }
+            .min { $0.minutes == $1.minutes ? $0.id < $1.id : $0.minutes < $1.minutes }
+        guard let quickest, quickest.id != best.id, Int(best.minutes.rounded()) - Int(quickest.minutes.rounded()) >= 2 else { return nil }
+        return quickest.id
+    }
+
+    /// Live times can turn two options into the same trains. Show the better one. Every skate, walk and Apple option
+    /// stays, with up to four transit ways: the recommended and fastest ones, the best of skate and transit, subway
+    /// and bus, then the next best. The best of each family is kept before repeats are dropped, and a repeat is the
+    /// same family on the same lines between the same stops: a change at another station is another way.
+    private static func distinct(_ ranked: [TripOption], keeping pinned: Set<String>) -> [TripOption] {
+        var kept = pinned, families: Set<String> = []
+        for option in ranked where option.kind == .transit && families.insert(TripScore.family(option)).inserted { kept.insert(option.id) }
         var seen: Set<String> = []
-        return Array(ranked.filter { option in
+        let unique = ranked.filter { option in
             guard option.kind == .transit else { return true }
-            return seen.insert("\(option.walkMiles > 0)" + option.rides.map(\.line).joined(separator: "/")).inserted
-        }.prefix(5))
+            let key = TripScore.family(option) + option.rides.map { "\($0.line)@\($0.from.id)>\($0.to.id)" }.joined(separator: "/")
+            return seen.insert(key).inserted || kept.contains(option.id)
+        }
+        var room = 4 - unique.filter { $0.kind == .transit && kept.contains($0.id) }.count
+        return unique.filter { option in
+            guard option.kind == .transit, !kept.contains(option.id) else { return true }
+            room -= 1
+            return room >= 0
+        }
     }
 }
 
@@ -325,55 +432,125 @@ struct TripPlanner: Sendable {
     var live: any LiveSource = RelayTransit.configured.map { RelayTransit(base: $0) } ?? NoLiveTimes()
     /// The planner's clock. Always the real time in release builds; debug UI tests can start it at a set hour.
     var now: @Sendable () -> Date = { .now }
+    /// Fetches a newer timetable when one is due; true when one was activated. Nothing by default, so tests and
+    /// samples stay off the network; the app's planner uses `refreshTimetable`, with or without a live relay.
+    var timetables: @Sendable () async -> Bool = { false }
+
+    /// The timetable server's check, and the schedule warning updated after a new timetable.
+    static let refreshTimetable: @Sendable () async -> Bool = {
+        guard await TransitMap.refreshIfDue() else { return false }
+        await ScheduleStatus.shared.check()
+        return true
+    }
+    /// How long a plan waits for live train times before going on with the schedule.
+    var liveDeadline = Duration.seconds(4)
+    var maps: MapsPause = .shared
+    /// Street routes for transit legs in one plan, leading options first. Apple throttles apps that ask too often;
+    /// a leg past the budget keeps its straight-line guess.
+    static let legRoutes = 8
     static let farthestSkate = 25.0
+    /// Straight-line miles. Farther than this, walking the whole way isn't worth offering.
+    static let farthestWalk = 1.5
 
     func plan(from start: Spot, to end: Spot, rider: PlanRider, mode: Int? = nil, data: PlanData, at now: Date) async throws -> TripPlan {
-        let straight = start.miles(to: end)
+        let straight = start.miles(to: end), apple = AppleAsk(maps: maps, now: now)
         async let weatherResult = try? forecast.hours(at: start, around: now)
-        async let transitResult = result { try await routes.transitMinutes(from: start, to: end) }
+        async let transitResult = result { try await apple.ask { try await routes.transitMinutes(from: start, to: end) } }
         async let skateResult: Result<[PlannedRoute], PlanFailure> = straight > Self.farthestSkate
-            ? .failure(.noRoute) : result { try await routes.routes(from: start, to: end, walking: false) }
+            ? .failure(.noRoute) : result { try await route(start, end, walking: false, apple) }
         let speed = rider.pace.mph(mode: mode ?? rider.mode ?? 2)
         async let found = straight > 0.4 ? Self.search(data.transit, from: start, to: end, at: now, mph: speed) : []
 
         let drafts = await found
-        let times = await live.update(LiveTransit(), for: drafts.flatMap(\.draft.rides), at: now)
+        // Live times only refine the schedule, so a slow relay mustn't hold street routing. The live refresh catches up.
+        let times = (try? await Deadline.race(liveDeadline, else: PlanFailure.timeout) { [live] in
+            await live.update(LiveTransit(), for: drafts.flatMap(\.draft.rides), at: now)
+        }) ?? LiveTransit()
         let (hours, credit) = await weatherResult ?? ([], nil)
         // A first guess for choosing routes. `TripPlan.update` judges again over the timed options.
-        let window = TripWindow(hours: hours, start: start, end: end, estimate: max(10, straight * 1.3 / speed * 60) * 60)
+        let window = TripWindow(hours: hours, start: start, end: end, estimate: max(10, straight * Self.streetDetour / speed * 60) * 60)
         let context = window.context(at: now, minutes: 0)
         let weather = context.weather
 
         var detailed: [TripOption] = []
         let skate = await skateResult
-        if let found = try? skate.get() {
-            let candidates = found.map { skating($0, from: start, to: end, data: data, weather: weather).timed(rider, mode: mode, live: times, at: now) }
-            func order(_ option: TripOption) -> Double { TripScore.cost(option, context) ?? option.minutes + 1000 }
-            if let chosen = candidates.min(by: { order($0) < order($1) }) { detailed.append(chosen) }
-        }
+        let routed = (try? skate.get()) ?? []
+        let skates = routed.map { skating($0, id: "skate", from: start, to: end, data: data, weather: weather) }
         // Real streets for the leading options only.
         let leading = TripScore.ranked(drafts.map { $0.timed(rider, mode: mode, live: times, at: now) }, context)
-        var chosen = Array(leading.prefix(4))
+        // One of each family first, so a kind of way isn't lost before its streets are asked for.
+        var chosen = TripScore.shortlist(leading, count: 4)
         if let walk = leading.first(where: { $0.walkMiles > 0 }), !chosen.contains(where: { $0.id == walk.id }) { chosen.append(walk) }
-        detailed += await withTaskGroup(of: TripOption.self) { group in
-            for option in chosen { group.addTask { await detail(option, data: data, weather: weather) } }
+        // The leg budget goes to the leading options first.
+        var left = Self.legRoutes
+        let quotas = chosen.map { option in
+            let wanted = option.draft.moves.filter { !$0.inStation && $0.from.miles(to: $0.to) > TripLeg.streetRouteMiles }.count
+            defer { left -= min(left, wanted) }
+            return min(left, wanted)
+        }
+        let streets = await withTaskGroup(of: TripOption.self) { group in
+            for (option, quota) in zip(chosen, quotas) {
+                group.addTask { await detail(option, data: data, weather: weather, mph: speed, quota: quota, apple) }
+            }
             return await group.reduce(into: []) { $0.append($1) }
         }
-        let transit = await transitResult
-        if let minutes = try? transit.get(), minutes > 0 { detailed.append(TripOption(id: "apple", kind: .apple, fixedMinutes: minutes)) }
-        try Task.checkCancellation()
-        guard !detailed.isEmpty else {
-            if case .failure(let failure) = skate { throw failure }
-            throw PlanFailure.noRoute
+        let candidates = skates.map { $0.timed(rider, mode: mode, live: times, at: now) }
+        // Apple's alternates, judged like options: time, traffic and surface. Apple's first is only its quickest.
+        func order(_ option: TripOption) -> Double { (TripScore.cost(option, context) ?? option.minutes + 1000) + TripScore.roadWeight(option) }
+        if let pick = candidates.indices.min(by: { order(candidates[$0]) < order(candidates[$1]) }) {
+            // The other route stays one tap away, so the rider makes the call. `TripPlan.update` says which is which.
+            if let index = Self.alternate(to: pick, among: candidates, routes: routed) {
+                detailed.append(skating(routed[index], id: TripOption.alternateSkate, from: start, to: end, data: data, weather: weather))
+            }
+            detailed.append(candidates[pick])
+            if straight <= Self.farthestWalk { detailed.append(await walking(routed[pick], from: start, to: end, apple)) }
         }
+        detailed += streets
+        // Apple's transit card is always offered, apart from Coast's own ways: with its time when MapKit gives one,
+        // without when it doesn't, even when Coast has no way at all (delta audit R1). Offline, Maps can't route
+        // either, so the plan says so instead.
+        let appleMinutes = (try? await transitResult.get()).flatMap { $0 > 0 ? $0 : nil }
+        try Task.checkCancellation()
+        if detailed.isEmpty, case .failure(.offline) = skate { throw PlanFailure.offline }
+        var maps = TripOption(id: "apple", kind: .apple, fixedMinutes: appleMinutes ?? 0)
+        maps.fixedAt = appleMinutes.map { _ in now }
+        detailed.append(maps)
         var plan = TripPlan(detailed: detailed, compared: drafts.filter { draft in !chosen.contains { $0.id == draft.id } }, window: window,
-                            credit: credit, created: now, subwayExpired: data.subwayExpired, busExpired: data.busExpired)
+                            credit: credit, created: now, subwayExpired: data.subwayExpired, busExpired: data.busExpired,
+                            mapsBusy: await apple.busy)
         plan.update(rider, mode: mode, live: times, at: now)
         return plan
     }
 
     @concurrent private static func search(_ map: TransitMap?, from start: Spot, to end: Spot, at now: Date, mph: Double) async -> [TripOption] {
         map.map { TransitOptions.find($0, from: start, to: end, at: now, skateMPH: mph) } ?? []
+    }
+
+    /// One plan's Apple Maps requests: refused during the pause after Apple throttles, which they start when it does.
+    private actor AppleAsk {
+        let maps: MapsPause
+        let now: Date
+        private(set) var busy = false
+        init(maps: MapsPause, now: Date) { (self.maps, self.now) = (maps, now) }
+
+        func ask<T: Sendable>(_ work: @Sendable () async throws -> T) async throws -> T {
+            guard await maps.allows(at: now) else { busy = true; throw PlanFailure.busy }
+            do { return try await work() } catch {
+                if PlanFailure(error) == .busy {
+                    busy = true
+                    await maps.throttled(at: now)
+                }
+                throw error
+            }
+        }
+    }
+
+    /// A street route: one already fetched costs nothing, otherwise it is an Apple request. Without `apple`, only
+    /// one already fetched.
+    private func route(_ from: Spot, _ to: Spot, walking: Bool, _ apple: AppleAsk?) async throws -> [PlannedRoute] {
+        if let saved = await routes.saved(from: from, to: to, walking: walking) { return saved }
+        guard let apple else { throw PlanFailure.noRoute }
+        return try await apple.ask { try await routes.routes(from: from, to: to, walking: walking) }
     }
 
     private func result<T: Sendable>(_ work: @Sendable () async throws -> T) async -> Result<T, PlanFailure> {
@@ -384,48 +561,117 @@ struct TripPlanner: Sendable {
         let hills = data.terrain?.climb(along: path)
         let bearing = path.first.flatMap { a in path.last.map { a.bearing(to: $0) } } ?? 0
         return TripConditions(climb: hills?.up ?? 0, descent: hills?.down ?? 0, celsius: weather?.celsius,
-                              headwindMPH: weather?.headwind(bearing: bearing) ?? 0)
+                              headwindMPH: weather?.headwind(bearing: bearing) ?? 0,
+                              hillsKnown: (hills?.covered ?? 0) >= Self.knownHills)
     }
 
-    private func quality(_ route: PlannedRoute, _ data: PlanData) -> RouteQuality? {
-        guard let start = route.path.first, data.terrain?.contains(start) == true else { return nil }
-        return data.streets?.quality(of: route.path)
+    /// Below this share of the route with known height, a hill may be missing.
+    static let knownHills = 0.8
+
+    private typealias StreetProfile = (quality: RouteQuality, safety: RoadSafety)
+
+    private func profile(_ route: PlannedRoute, _ data: PlanData) -> StreetProfile? {
+        guard !route.walking, let start = route.path.first, data.terrain?.contains(start) == true,
+              let stretches = data.streets?.stretches(of: route.path), let mix = StreetMap.profile(stretches) else { return nil }
+        return (mix.quality, mix.safety)
     }
 
-    private func skating(_ route: PlannedRoute, from start: Spot, to end: Spot, data: PlanData, weather: RideWeather?) -> TripOption {
-        let move = TransitMove(from: start, to: end, toward: "", miles: route.miles, minutes: 0, quality: quality(route, data))
-        var option = TripOption(id: "skate", kind: .skate, draft: Itinerary(steps: [.move(move)], extraFares: 0))
+    /// What the skate clock adds to a leg with street data: the climb where terrain covers it.
+    private static func timing(_ streets: StreetProfile?, _ leg: TripConditions) -> LegTiming? {
+        streets.map { _ in LegTiming(climb: leg.hillsKnown ? leg.climb : nil) }
+    }
+
+    private func skating(_ route: PlannedRoute, id: String, from start: Spot, to end: Spot, data: PlanData, weather: RideWeather?) -> TripOption {
+        let streets = profile(route, data), conditions = conditions(route.path, data: data, weather: weather)
+        var move = TransitMove(from: start, to: end, toward: "", miles: route.miles, minutes: 0, quality: streets?.quality, safety: streets?.safety,
+                               timing: Self.timing(streets, conditions))
+        move.route = route.frozen
+        var option = TripOption(id: id, kind: .skate, draft: Itinerary(steps: [.move(move)], extraFares: 0))
         option.paths = [TripPath(spots: route.path, style: .skate)]
         option.notices = route.notices
-        option.conditions = conditions(route.path, data: data, weather: weather)
+        option.conditions = conditions
+        if route.walking { option.routeNote = Self.walkingPath }
         return option
     }
 
-    /// Replaces straight-line guesses with street routes. A leg that fails keeps its guess.
-    private func detail(_ option: TripOption, data: PlanData, weather: RideWeather?) async -> TripOption {
-        var draft = option.draft, paths: [TripPath] = [], notices: [String] = []
+    static let walkingPath = "No bike route here; using a walking path."
+
+    /// The quickest route by Coast's own timing when Coast picked another, whatever Apple's order, or
+    /// else a route with clearly calmer, smoother streets. When Coast picked a route other than Apple's first and
+    /// neither applies, Apple's first stays one tap away. A walking path says nothing about lanes, so it is never
+    /// offered as the other route.
+    static func alternate(to pick: Int, among candidates: [TripOption], routes: [PlannedRoute]) -> Int? {
+        guard !routes[pick].walking else { return nil }
+        let others = candidates.indices.filter { $0 != pick && !routes[$0].walking }
+        if let quickest = others.min(by: { candidates[$0].minutes < candidates[$1].minutes }),
+           candidates[quickest].minutes < candidates[pick].minutes { return quickest }
+        guard pick == 0 else { return routes[0].walking ? nil : 0 }
+        func streets(_ option: TripOption) -> Double { TripScore.streetWeight(option.quality, option.roads) }
+        // A twentieth of a minute per skated minute: a minute on a 20-minute ride.
+        return candidates.indices.dropFirst().filter { !routes[$0].walking && streets(candidates[$0]) < streets(candidates[0]) - 0.05 }
+            .min { streets(candidates[$0]) < streets(candidates[$1]) }
+    }
+
+    /// Street miles per straight mile, for a trip without a street route.
+    static let streetDetour = 1.3
+    static let walkEstimate = "Walking time is an estimate: Apple Maps had no walking route."
+
+    /// Walk on Apple's walking route. The skate's route is reused only when it already was Apple's walking
+    /// answer; otherwise one walking request. Without one, the time is an estimate and there are no turns.
+    private func walking(_ skate: PlannedRoute, from start: Spot, to end: Spot, _ apple: AppleAsk) async -> TripOption {
+        var foot = skate.frozen?.walked
+        if foot == nil { foot = (try? await route(start, end, walking: true, apple))?.first?.frozen?.walked }
+        var move = TransitMove(from: start, to: end, toward: "", miles: foot?.miles ?? start.miles(to: end) * Self.streetDetour,
+                               minutes: 0, walking: true)
+        move.route = foot
+        move.unverified = foot == nil
+        var option = TripOption(id: "walk", kind: .walk, draft: Itinerary(steps: [.move(move)], extraFares: 0))
+        if let foot {
+            option.paths = [TripPath(spots: foot.path, style: .walk)]
+        } else {
+            option.paths = [TripPath(spots: [start, end], style: .walk)]
+            option.routeNote = Self.walkEstimate
+        }
+        return option
+    }
+
+    /// Replaces straight-line guesses with street routes, for up to `quota` legs. A leg that fails or is past the
+    /// quota keeps its guess.
+    private func detail(_ option: TripOption, data: PlanData, weather: RideWeather?, mph: Double, quota: Int, _ apple: AppleAsk) async -> TripOption {
+        var draft = option.draft, paths: [TripPath] = [], notices: [String] = [], walkingPath = false, quota = quota
         var total = TripConditions(celsius: weather?.celsius), wind = 0.0
         for index in draft.steps.indices {
             switch draft.steps[index] {
             case .ride(let ride): paths.append(TripPath(spots: ride.path, style: .ride(ride.line)))
             case .move(var move):
                 guard !move.inStation else { continue }
-                var path = [move.from, move.to]
-                if move.from.miles(to: move.to) > 0.05,
-                   let route = try? await routes.routes(from: move.from, to: move.to, walking: move.walking).first {
+                var path = [move.from, move.to], routed = false
+                var streets: StreetProfile?
+                let far = move.from.miles(to: move.to) > TripLeg.streetRouteMiles, asking = far && quota > 0
+                if asking { quota -= 1 }
+                // Past the quota, only a route already fetched.
+                if far, let route = await street(move, data: data, mph: mph, asking ? apple : nil) {
                     move.miles = route.miles
-                    move.quality = move.walking ? nil : quality(route, data)
+                    streets = move.walking ? nil : profile(route, data)
+                    move.quality = streets?.quality
+                    move.safety = streets?.safety
                     path = route.path
+                    move.route = route.frozen
+                    routed = true
                     notices += route.notices
+                    walkingPath = walkingPath || (!move.walking && route.walking)
+                }
+                if !move.walking {
+                    let leg = conditions(path, data: data, weather: weather)
+                    move.timing = Self.timing(streets, leg)
+                    total.climb += leg.climb
+                    total.descent += leg.descent
+                    // A straight-line guess has no street path, so its hills are unknown.
+                    total.hillsKnown = total.hillsKnown && leg.hillsKnown && (routed || move.from.miles(to: move.to) <= TripLeg.streetRouteMiles)
+                    wind += leg.headwindMPH * move.miles
                 }
                 draft.steps[index] = .move(move)
                 paths.append(TripPath(spots: path, style: move.walking ? .walk : .skate))
-                if !move.walking {
-                    let leg = conditions(path, data: data, weather: weather)
-                    total.climb += leg.climb
-                    total.descent += leg.descent
-                    wind += leg.headwindMPH * move.miles
-                }
             }
         }
         var result = TripOption(id: option.id, kind: .transit, draft: draft)
@@ -433,7 +679,29 @@ struct TripPlanner: Sendable {
         result.conditions = total
         result.paths = paths
         result.notices = Array(Set(notices)).sorted()
+        if walkingPath { result.routeNote = Self.walkingPath }
         return result
+    }
+
+    /// The leg's street route. For skating, the alternate with the least time, traffic and rough surface, judged
+    /// as `TripScore` judges a skate. Uses the alternates already returned, so it asks Apple for nothing more.
+    private func street(_ move: TransitMove, data: PlanData, mph: Double, _ apple: AppleAsk?) async -> PlannedRoute? {
+        guard let found = try? await route(move.from, move.to, walking: move.walking, apple) else { return nil }
+        guard !move.walking else { return found.first }
+        return found.min { a, b in
+            func cost(_ route: PlannedRoute) -> Double {
+                route.miles / mph * 60 * Self.streetFactor(route.path, walking: route.walking, data: data)
+            }
+            return cost(a) < cost(b)
+        }
+    }
+
+    /// 1 plus the traffic and rough-surface weight of a skate route, from the street map already loaded. Plan picks a
+    /// leg's streets by time times this; a mid-trip reroute picks the same way (S22), with no new requests.
+    static func streetFactor(_ path: [Spot], walking: Bool, data: PlanData?) -> Double {
+        guard !walking, let data, let start = path.first, data.terrain?.contains(start) == true,
+              let stretches = data.streets?.stretches(of: path), let mix = StreetMap.profile(stretches) else { return 1 }
+        return 1 + TripScore.streetWeight(mix.quality, mix.safety)
     }
 }
 
@@ -443,6 +711,8 @@ final class PlanModel {
     let locator = PlanLocator()
     let search = PlanSearch()
     private(set) var data: PlanData?
+    /// The schedule update `data` was loaded from.
+    @ObservationIgnored private var dataUpdates = 0
     private(set) var phase = Phase.empty
     private(set) var plan: TripPlan?
     private(set) var destination: PlanPlace?
@@ -451,6 +721,13 @@ final class PlanModel {
     /// A ride mode being compared. It never changes the board.
     private(set) var preview: Int?
     private(set) var promise: TripPromise?
+    /// When the Plan tab asked for a ride to start. A start takes a few seconds at most.
+    @ObservationIgnored private var expected: Date?
+    /// The session's recording ride, as `follow` last saw it.
+    @ObservationIgnored private var recording: UUID?
+    /// The plan's own plain ride is recording, so the plan holds still under the riding view: no replan, and its
+    /// card stays selected.
+    private var riding: Bool { promise?.ride != nil && promise?.ride == recording }
     private(set) var checks: [TripCheck]
     /// A copy of the board's state, so drawing the screen doesn't rebuild the range model.
     private(set) var rider = PlanRider()
@@ -460,12 +737,12 @@ final class PlanModel {
     @ObservationIgnored private var lookup: Task<Void, Never>?
     @ObservationIgnored private let planner: TripPlanner
     @ObservationIgnored private let defaults: UserDefaults
-
     init(planner: TripPlanner = TripPlanner(), defaults: UserDefaults = .standard) {
         self.planner = planner
         self.defaults = defaults
-        checks = Self.read([TripCheck].self, "plan.checks", defaults) ?? []
+        checks = TripCheckStore.all(in: defaults)
         promise = Self.read(TripPromise.self, "plan.promise", defaults)
+
     }
 
     var option: TripOption? { plan?.options.first { $0.id == selected } ?? plan?.options.first }
@@ -474,10 +751,20 @@ final class PlanModel {
     /// The planner's clock, for trip guidance and departure times.
     var clock: @Sendable () -> Date { planner.now }
 
+    /// Loads the timetable, and a newer one when it is due or was activated elsewhere (`ScheduleStatus.updates`).
+    /// A plan already showing is made again on the new timetable.
     func load() async {
-        if data == nil { data = await PlanData.load() }
-        guard let relay = planner.live as? RelayTransit, await ScheduleStore.refresh(relay, at: .now) else { return }
-        data = await PlanData.load()
+        var changed = false
+        if data == nil || dataUpdates != ScheduleStatus.shared.updates {
+            changed = data != nil
+            dataUpdates = ScheduleStatus.shared.updates
+            data = await PlanData.load()
+        }
+        if await planner.timetables() {
+            data = await PlanData.load()
+            changed = true
+        }
+        if changed, plan != nil, phase == .ready { replan(rider) }
     }
 
     /// Looks up a search result, then plans to or from it. `done` gets nil when a place was found, otherwise
@@ -607,10 +894,20 @@ final class PlanModel {
     }
 
     private func show(_ new: TripPlan) {
+        if riding, let id = promise?.option, new.options.contains(where: { $0.id == id }) {
+            plan = new
+            selected = id
+            return
+        }
         // Follow the best option until the rider picks one.
         let following = selected == nil || selected == plan?.best
+        // A picked skate route stays on the same streets when a new plan, perhaps from a few steps on, swaps which
+        // one Coast prefers.
+        let picked = following ? nil : option.flatMap { $0.kind == .skate ? $0.followRoutes[0] : nil }
         plan = new
-        if following || !new.options.contains(where: { $0.id == selected }) { selected = new.best ?? new.options.first?.id }
+        if let picked, let same = FrozenRoute.closest(to: picked, among: new.options.filter { $0.kind == .skate }, by: { $0.followRoutes[0] }) {
+            selected = same.id
+        } else if following || !new.options.contains(where: { $0.id == selected }) { selected = new.best ?? new.options.first?.id }
     }
 
     /// New battery level, reserve or mode.
@@ -623,8 +920,8 @@ final class PlanModel {
 
     private func adopt(_ rider: PlanRider) {
         self.rider = rider
-        // A board with fewer modes than the one being compared.
-        if let preview, rider.modes?.contains(preview) == false { self.preview = nil }
+        // A board with fewer modes than the one being compared, or a board now in the compared mode.
+        if let preview, rider.modes?.contains(preview) == false || rider.mode == preview { self.preview = nil }
     }
 
     func preview(_ mode: Int) {
@@ -638,6 +935,9 @@ final class PlanModel {
         show(next)
     }
 
+    /// How long a plan stands before it is planned again, Apple's time with it.
+    nonisolated static let planLife: TimeInterval = 600
+
     /// Failed live refreshes in a row, for backoff.
     private(set) var refreshFailures = 0
     /// Seconds until the next refresh: 30, doubling after each failure up to 5 minutes, as in trip guidance.
@@ -646,7 +946,7 @@ final class PlanModel {
     /// Called while a plan is on screen, every `refreshDelay` seconds. A plan with no train or bus fetches nothing.
     func refreshTimes() async {
         guard phase == .ready, let current = plan else { return }
-        if planner.now().timeIntervalSince(current.created) > 600 { refresh(); return }
+        if planner.now().timeIntervalSince(current.created) > Self.planLife, !riding { refresh(); return }
         guard !current.rides.isEmpty else { return }
         let live = await planner.live.update(current.live, for: current.rides, at: planner.now())
         guard !Task.isCancelled, phase == .ready, var next = plan, next.created == current.created else { return }
@@ -663,23 +963,146 @@ final class PlanModel {
 
     // MARK: Promises and results
 
-    /// Call when a recorded ride starts.
-    func began(_ ride: Ride) {
-        guard let option, let battery = option.battery, option.skateMiles > 0.3, battery.mode == ride.mode else { promise = nil; return }
-        promise = TripPromise(start: ride.start, miles: option.skateMiles, mode: battery.mode, usage: battery.usage, minutes: option.skateMinutes)
-        write(promise, "plan.promise")
+    /// The Plan tab's record button. Only a ride that starts soon after it gets a promise, so a Dashboard or
+    /// Watch start while a plan is open isn't mistaken for this trip.
+    func expectRide() { expected = .now }
+
+    /// `PromiseKeeper` calls this at launch and whenever the rides or the guided trip change. `board` is nil for the
+    /// demo, whose rides never become checks. `guiding` holds a guided trip's promise while the guide is open or the
+    /// trip waits to resume. Settling comes first, and a new ride never replaces a promise still pending.
+    func follow(_ active: Ride?, rides: [Ride], board: String?, guiding: Bool) {
+        recording = active?.id
+        settle(active: active, rides: rides, guiding: guiding)
+        if let active, active.tripID == nil, promise == nil, let expected, Date.now.timeIntervalSince(expected) < 30 {
+            self.expected = nil
+            began(active, board: board)
+        }
     }
 
-    /// Call when it ends. The saved ride shows how close the plan was.
-    func ended(_ rides: [Ride]) {
-        guard let promise else { return }
-        if let ride = rides.first(where: { abs($0.start.timeIntervalSince(promise.start)) < 1 }), let check = promise.check(ride) {
-            checks = (checks + [check]).suffix(20)
-            write(checks, "plan.checks")
-        }
-        self.promise = nil
-        defaults.removeObject(forKey: "plan.promise")
+    /// The board a ride's checks are kept for. Nil for the demo.
+    static func checkBoard(_ session: BoardSession) -> String? { session.demo ? nil : session.savedID?.uuidString }
+
+    private func began(_ ride: Ride, board: String?) {
+        guard let option, option.kind == .skate, let battery = option.battery, option.skateMiles > 0.3, battery.mode == ride.mode
+        else { keep(nil); return }
+        var promise = TripPromise(start: ride.start, miles: option.skateMiles, mode: battery.mode, usage: battery.usage,
+                                  minutes: option.skateMinutes)
+        promise.option = option.id
+        promise.ride = ride.id
+        promise.board = board
+        promise.legs = option.predictions(scale: rider.pace.scale, setup: rider.setup)
+        keep(promise)
     }
+
+    /// The planned weather of the ride this plan promised, so the saved ride teaches the range model its cold. The
+    /// session keeps the first temperature only.
+    func temperature(of ride: Ride) -> Double? {
+        guard let promise, promise.ride == ride.id else { return nil }
+        return plan?.options.first { $0.id == promise.option }?.conditions.celsius
+    }
+
+    /// Call when a guided trip starts. Its skate legs are compared together once it arrives. `started` is the option
+    /// as it was at Start, when a new plan may have moved the selection since.
+    func guided(_ trip: UUID, board: String?, started: TripOption? = nil) {
+        // An arrived trip is compared once its ride saves. A second Start never drops that comparison: the new trip
+        // goes without one.
+        if let pending = promise, pending.arrived, let other = pending.trip, other != trip { return }
+        guard let option = started ?? option, let battery = option.battery, option.skateMiles > 0.3 else { keep(nil); return }
+        var promise = TripPromise(start: planner.now(), miles: option.skateMiles, mode: battery.mode, usage: battery.usage,
+                                  minutes: option.skateMinutes)
+        promise.option = option.id
+        promise.trip = trip
+        promise.board = board
+        promise.legs = option.predictions(scale: rider.pace.scale, setup: rider.setup)
+        keep(promise)
+    }
+
+    /// Call when a guided trip's ride starts on skate leg `leg` of `option`, counting skate legs from 0. That ride
+    /// alone is compared with that leg's time. A ride on another way than the promised one means the rider switched,
+    /// so no leg's time applies any more.
+    func bind(ride: UUID, option: String, leg: Int) {
+        guard var promise, promise.trip != nil, promise.legs != nil else { return }
+        if promise.option == option {
+            promise.bind(ride: ride, leg: leg)
+        } else {
+            forget(&promise)
+        }
+        keep(promise)
+    }
+
+    /// The rider took another way mid-trip. Its miles and battery aren't the ride's any more, so the trip is compared
+    /// with nothing: no battery check and no leg times.
+    func switched(trip: UUID) {
+        guard var promise, promise.trip == trip else { return }
+        forget(&promise)
+        keep(promise)
+    }
+
+    private func forget(_ promise: inout TripPromise) {
+        promise.legs = nil
+        promise.bound = nil
+        promise.board = nil
+    }
+
+    /// Call when the guide closes. An ended trip may be partial, so it isn't compared.
+    func guideClosed(arrived: Bool) {
+        guard var promise, promise.trip != nil else { return }
+        guard arrived else { keep(nil); return }
+        promise.arrived = true
+        keep(promise)
+    }
+
+    /// Compares the promise with its saved rides once nothing of it is still recording, then drops it. A promise
+    /// whose ride never saved, from an older build, or for a trip that never arrived is dropped unchecked.
+    private func settle(active: Ride?, rides: [Ride], guiding: Bool) {
+        guard let promise else { return }
+        let finished: [Ride]
+        if let id = promise.ride {
+            guard active?.id != id else { return }
+            finished = rides.filter { $0.id == id }
+        } else if let trip = promise.trip {
+            guard !guiding, active?.tripID != trip else { return }
+            // A stretch cut short when Coast was killed says nothing true about the plan: the rest is still compared.
+            finished = promise.arrived ? rides.filter { $0.tripID == trip && !$0.interrupted } : []
+        } else { finished = [] }
+        if let board = promise.board, let check = promise.check(finished) {
+            checks = TripCheckStore.add(check, board: board, in: defaults)
+        }
+        if let board = promise.board {
+            let legs = promise.timing(finished)
+            if !legs.isEmpty { write(Array((timing(for: board) + legs).suffix(Self.keptTiming)), Self.timingKey(board)) }
+        }
+        keep(nil)
+    }
+
+    private func keep(_ promise: TripPromise?) {
+        self.promise = promise
+        if let promise { write(promise, "plan.promise") } else { defaults.removeObject(forKey: "plan.promise") }
+    }
+
+    /// The arrival while riding the planned ride, or a guided trip's skate leg, from the charge it has used so far.
+    /// Nil for any other ride, and once a mode change or gap means the plan's rate no longer applies.
+    func progress(_ ride: Ride) -> Arrival? {
+        guard let promise, promise.ride == ride.id || promise.bound?[ride.id] != nil, ride.clean, !ride.interrupted, ride.segments == nil else { return nil }
+        return promise.arrival(ride, reserve: rider.reserve)
+    }
+
+    /// The one arrival every card shows. While a ride records, only the planned option has one, and it is the
+    /// riding figure, never the whole trip charged again from the current level.
+    func arrival(_ option: TripOption, riding ride: Ride?) -> Arrival? {
+        guard let ride else { return option.battery?.oneWay }
+        return promise?.option == option.id ? progress(ride) : nil
+    }
+
+    /// This board's checks, oldest first. The demo and checks saved before boards were kept have none.
+    func checks(for board: String?) -> [TripCheck] { TripCheckStore.checks(for: board, among: checks) }
+
+    /// This board's timed skate legs, oldest first. The demo has none.
+    func timing(for board: String?) -> [TimingCheck] {
+        board.flatMap { Self.read([TimingCheck].self, Self.timingKey($0), defaults) } ?? []
+    }
+    static let keptTiming = 30
+    private static func timingKey(_ board: String) -> String { "plan.timing." + board }
 
     private static func read<T: Decodable>(_ type: T.Type, _ key: String, _ defaults: UserDefaults) -> T? {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
@@ -701,10 +1124,31 @@ final class PlanModel {
     }
 }
 
+extension BoardSession {
+    /// Forget board also removes what Plan learned about the board. CoastApp wires it to the plan it shows.
+    func forgetsPlanLearning(in plan: PlanModel) {
+        onForget = { [weak plan] board in plan?.forget(board: board) }
+    }
+}
+
+extension PlanModel {
+    /// Forget board in Garage: everything Plan learned about the board goes, from memory and storage. Its trip checks (the range band), its timed skate legs (the pace) and its saved charge. A planned trip
+    /// still open for it can no longer teach it. Other boards keep theirs.
+    func forget(board: String) {
+        checks = TripCheckStore.forget(board, in: defaults)
+        defaults.removeObject(forKey: Self.timingKey(board))
+        defaults.removeObject(forKey: "plan.charge." + board)
+        if var promise, promise.board == board {
+            forget(&promise)
+            keep(promise)
+        }
+    }
+}
+
 extension PlanRider {
     /// Reads the session’s public state. Nothing here changes the board.
     @MainActor
-    init(_ session: BoardSession, saved: ChargeReading?, checks: [TripCheck] = []) {
+    init(_ session: BoardSession, saved: ChargeReading?, timing: [TimingCheck] = []) {
         let board = session.board
         let live = board.byte(.battery).flatMap { percent in board.dates[.battery].map { ChargeReading(percent: percent, date: $0) } }
         let ridden = session.lastRide.map { ChargeReading(percent: $0.remaining, date: $0.end) }
@@ -716,8 +1160,31 @@ extension PlanRider {
         reserve = session.prefs.reserve
         mode = session.lastMode
         modes = session.modeSlots
+        // Carries this board's trip checks as misses, so Plan and Board show one band.
         energy = session.rangeModel
-        energy?.misses = checks.map(\.miss)
-        pace = SkatePace(history: session.prefs.rides, source: session.rangeSource, setup: session.prefs.setup)
+        setup = session.prefs.setup
+        pace = SkatePace(history: session.prefs.rides, source: session.rangeSource, setup: session.prefs.setup, timing: timing)
     }
+}
+
+/// The trip session tells the plan about its guided trip, whichever tab is showing.
+extension PlanModel: TripPromising {
+    func bind(ride: UUID, option: String, leg: Int, trip: UUID) {
+        guard promise?.trip == trip else { return }
+        bind(ride: ride, option: option, leg: leg)
+    }
+
+    func closed(trip: UUID, arrived: Bool) {
+        guard promise?.trip == trip else { return }
+        guideClosed(arrived: arrived)
+    }
+
+    /// Coast took a new route mid-trip (S22). The check stays, noted, rather than being dropped.
+    func rerouted(trip: UUID) {
+        guard var promise, promise.trip == trip else { return }
+        promise.rerouted = true
+        keep(promise)
+    }
+
+    func arrival(riding ride: Ride) -> Arrival? { progress(ride) }
 }

@@ -30,6 +30,12 @@ struct WatchCommand: Codable, Equatable, Sendable {
     }
 
     /// Returns nil for anything that is not a current, well-formed command.
+    /// What the Watch shows for a request it couldn't send yet: waiting while it will still be retried, and not
+    /// reachable only once it's too old to send (Release20-Rides L6).
+    func unsent(at now: Date) -> WatchCommandReply {
+        now.timeIntervalSince(issuedAt) < Self.maxAge ? .waiting : .refused("iPhone not reachable")
+    }
+
     static func decode(_ data: Data, now: Date) -> WatchCommand? {
         guard data.count <= 256, data.starts(with: prefix),
               let command = try? JSONDecoder().decode(Self.self, from: data.dropFirst(prefix.count)),
@@ -41,12 +47,15 @@ struct WatchCommand: Codable, Equatable, Sendable {
 struct WatchCommandReply: Codable, Equatable, Sendable {
     enum Outcome: String, Codable, Sendable {
         case starting, recording, finishing, saved, idle, refused
+        /// Only on the Watch: a request queued until iPhone is reachable.
+        case waiting
     }
 
     let outcome: Outcome
     let message: String
 
     static let starting = Self(outcome: .starting, message: "Starting on iPhone")
+    static let waiting = Self(outcome: .waiting, message: "Waiting for iPhone…")
     static let connecting = Self(outcome: .starting, message: "Connecting on iPhone")
     static let recording = Self(outcome: .recording, message: "Riding on iPhone")
     static let finishing = Self(outcome: .finishing, message: "Saving on iPhone")
@@ -68,22 +77,18 @@ struct WatchRideContext: Equatable, Sendable {
     var live = false
     var recording = false
     var busy = false
-    /// A saved, trusted board the phone may reconnect to read-only to record a ride.
-    var reconnectable = false
     /// Start of the ride the phone is recording, if any.
     var rideStart: Date?
 }
 
 enum WatchCommandDecision: Equatable, Sendable {
     case requestStart, requestFinish
-    /// Reconnect read-only to the saved board, then start the ride once mileage is fresh.
-    case connectAndStart
     case reply(WatchCommandReply)
 }
 
 enum WatchCommandPolicy {
-    /// A watch request can only start or finish a ride. It never writes a setting. It may ask
-    /// the phone to reconnect read-only to the saved, trusted board for a ride, nothing else.
+    /// A watch request can only start or finish a ride. It never writes a setting. A start without a live link never
+    /// reaches here: `handleWatch` sends it through the ride connection first (Release20-Rides L1).
     /// `ride` is the phone ride an End was meant for, when the Watch knew it.
     static func decide(_ kind: WatchCommandKind, context: WatchRideContext, ride: Date? = nil) -> WatchCommandDecision {
         if context.demo { return .reply(.refused("Demo mode on iPhone")) }
@@ -92,7 +97,7 @@ enum WatchCommandPolicy {
             if context.recording { return .reply(.recording) }
             guard !context.busy else { return .reply(.refused("iPhone is busy. Try again.")) }
             if context.live { return .requestStart }
-            return context.reconnectable ? .connectAndStart : .reply(.refused("Connect board on iPhone"))
+            return .reply(.refused("Connect board on iPhone"))
         case .endRide:
             guard context.recording else { return .reply(.idle) }
             // A queued End from an earlier ride must not finish this one.

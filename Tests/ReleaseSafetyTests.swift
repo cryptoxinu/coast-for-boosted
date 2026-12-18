@@ -2,6 +2,13 @@ import XCTest
 @testable import Coast
 
 final class ReleaseSafetyTests: XCTestCase {
+    /// Release 20 L6 (Bluetooth) and L5 (rides): the archive must carry the release plan's version, not build 19's.
+    func testAppIsVersion067Build20() {
+        let info = Bundle.main.infoDictionary ?? [:]
+        XCTAssertEqual(info["CFBundleShortVersionString"] as? String, "0.6.7")
+        XCTAssertEqual(info["CFBundleVersion"] as? String, "20")
+    }
+
     func testFirmwareMustBeExactForBeamsAndModes() {
         var board = Snapshot.demo
         let now = Date.now

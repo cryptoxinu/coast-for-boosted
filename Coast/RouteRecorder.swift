@@ -22,6 +22,10 @@ final class RouteRecorder {
     }
     @ObservationIgnored private var lastWrite = Date.distantPast
     @ObservationIgnored private var dirty = false
+    /// How much of the route and log the journal already holds.
+    @ObservationIgnored private var journaled = (points: 0, board: 0, gps: 0)
+    /// The next checkpoint writes the whole ride: at the start, after thinning and after a failed write.
+    @ObservationIgnored private var journalReset = true
     @ObservationIgnored private let store: RouteStore
     @ObservationIgnored private let logger = Logger(subsystem: "Coast", category: "Route")
     /// Set when a write fails, so the ride screen can say the route may be incomplete.
@@ -36,8 +40,13 @@ final class RouteRecorder {
         sampler = RouteSampler()
         lastWrite = start
         dirty = false
+        journaled = (0, 0, 0)
+        journalReset = true
         writeFailed = false
     }
+
+    /// At launch, before any ride starts: rebuilds the files of a ride that was killed mid-recording.
+    func recoverInterrupted() { store.recoverJournals() }
 
     /// Called with each live board reading during the ride.
     func observe(_ board: Snapshot, at now: Date) {
@@ -61,14 +70,27 @@ final class RouteRecorder {
         checkpoint(at: now)
     }
 
-    /// Saves new data in the background, at most every 30 s, so a crash or kill keeps the ride so far.
+    /// Saves new data in the background, at most every 30 s, so a crash or kill keeps the ride so far. Each checkpoint
+    /// appends only what was kept since the last one (Release 20 lifecycle L9), instead of rewriting the whole ride.
     func checkpoint(at now: Date = .now) {
-        guard dirty, log != nil, now.timeIntervalSince(lastWrite) >= Self.checkpointInterval else { return }
+        guard dirty, let log, now.timeIntervalSince(lastWrite) >= Self.checkpointInterval else { return }
         dirty = false
         lastWrite = now
-        store.saveLater(route: route, log: log) { [weak self, logger] error in
+        let points = mapping ? sampler.kept : []
+        // Thinning and halving drop kept items, so the journal no longer matches: start it over.
+        let reset = journalReset || points.count < journaled.points || log.board.count < journaled.board
+            || log.gps.count < journaled.gps
+        let from = reset ? (points: 0, board: 0, gps: 0) : journaled
+        let chunk = RideChunk(rideID: log.rideID, start: log.start, points: Array(points[from.points...]),
+                              board: Array(log.board[from.board...]), gps: Array(log.gps[from.gps...]))
+        journaled = (points.count, log.board.count, log.gps.count)
+        journalReset = false
+        store.journalLater(chunk, replacing: reset) { [weak self, logger] error in
             logger.error("Route checkpoint failed: \(error.localizedDescription)")
-            Task { @MainActor in self?.writeFailed = true }
+            Task { @MainActor in
+                self?.writeFailed = true
+                self?.journalReset = true
+            }
         }
     }
 
@@ -82,19 +104,26 @@ final class RouteRecorder {
         sampler = RouteSampler()
         finalLog.finished = true
         finalLog.interrupted = ride.interrupted
+        var saved = true
         if var finalRoute {
             finalRoute.finished = true
             finalRoute.interrupted = ride.interrupted
-            save { try store.save(finalRoute) }
+            saved = save { try store.save(finalRoute) } && saved
         }
-        if !finalLog.board.isEmpty || !finalLog.gps.isEmpty { save { try store.save(finalLog) } }
+        if !finalLog.board.isEmpty || !finalLog.gps.isEmpty { saved = save { try store.save(finalLog) } && saved }
+        // A failed final save keeps the journal, so the next launch rebuilds what it can.
+        if saved { store.removeJournal(finalLog.rideID) }
         return GPSCalibration.check(finalLog, ride: ride)
     }
 
-    private func save(_ write: () throws -> Void) {
-        do { try write() } catch {
+    private func save(_ write: () throws -> Void) -> Bool {
+        do {
+            try write()
+            return true
+        } catch {
             logger.error("Ride file save failed: \(error.localizedDescription)")
             writeFailed = true
+            return false
         }
     }
 

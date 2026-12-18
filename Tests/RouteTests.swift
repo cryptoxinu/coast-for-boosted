@@ -169,7 +169,9 @@ final class RouteTests: XCTestCase {
         recorder.begin(ride.id, at: ride.start, mapping: true)
         let fixes = (0..<10).map { RouteFixture.fix(Double($0) * 6, at: ride.start.addingTimeInterval(Double($0) + 25)) }
         recorder.ingest(fixes, board: board, setup: ride.setup, at: now)
-        let partial = try XCTUnwrap(try store.load(ride.id), "Checkpoint after 30 s")
+        // What a kill now would leave, rebuilt as the next launch does.
+        XCTAssertEqual(store.recoverJournals(), [ride.id], "Checkpoint after 30 s")
+        let partial = try XCTUnwrap(try store.load(ride.id))
         XCTAssertFalse(partial.finished)
         XCTAssertTrue(partial.partial)
         XCTAssertEqual(partial.points.count, 10)
@@ -218,6 +220,7 @@ final class RouteTests: XCTestCase {
         let ride = RouteFixture.ride(start: now.addingTimeInterval(-40))
         recorder.begin(ride.id, at: ride.start, mapping: true)
         recorder.observe(board, at: now)
+        store.recoverJournals()
         XCTAssertNotNil(try store.loadLog(ride.id), "Checkpointed after 30 s")
         XCTAssertNil(try store.load(ride.id), "No fix yet, so no route file")
         board.ingest(.speed, [0x30, 0x0a], at: now.addingTimeInterval(1))
@@ -226,6 +229,123 @@ final class RouteTests: XCTestCase {
         recorder.finish(ride)
         XCTAssertNil(try store.load(ride.id))
         XCTAssertEqual(try store.loadLog(ride.id)?.board.count, 2)
+    }
+
+    // MARK: Release 20 lifecycle L9 · Checkpoints append
+
+    /// The journal's lines, decoded.
+    private func journal(_ store: RouteStore, _ id: UUID) throws -> [RideChunk] {
+        // Checkpoints are written on the store's serial queue. Removing another ride's journal waits for them.
+        store.removeJournal(UUID())
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return try Data(contentsOf: store.journalURL(for: id)).split(separator: 0x0A).map { try decoder.decode(RideChunk.self, from: $0) }
+    }
+
+    /// A ride of `minutes`, one fix and one board reading a second, checkpointed as it goes.
+    @MainActor
+    private func record(_ recorder: RouteRecorder, _ ride: Ride, minutes: Int) {
+        var board = Snapshot.demo
+        for second in 1...(minutes * 60) {
+            let now = ride.start.addingTimeInterval(Double(second))
+            board.ingest(.speed, [0x28, 0x0a], at: now)
+            recorder.observe(board, at: now)
+            recorder.ingest([RouteFixture.fix(Double(second) * 6, at: now)], board: board, setup: ride.setup, at: now)
+        }
+    }
+
+    /// Each checkpoint writes only what it adds, so a long ride costs the same per checkpoint as a short one, instead of
+    /// rewriting the whole ride every 30 s.
+    @MainActor
+    func testEachCheckpointAppendsOnlyWhatIsNew() throws {
+        let store = store()
+        let recorder = RouteRecorder(store: store)
+        let ride = RouteFixture.ride()
+        recorder.begin(ride.id, at: ride.start, mapping: true)
+        record(recorder, ride, minutes: 10)
+        recorder.checkpoint(at: ride.start.addingTimeInterval(10 * 60 + 30))
+        let chunks = try journal(store, ride.id)
+        XCTAssertEqual(chunks.count, 21, "One line per checkpoint: every 30 s, then the last one")
+        XCTAssertLessThanOrEqual(chunks.map(\.board.count).max() ?? 0, 31, "No line repeats the ride so far")
+        XCTAssertEqual(chunks.reduce(0) { $0 + $1.board.count }, recorder.log?.board.count)
+        XCTAssertEqual(chunks.reduce(0) { $0 + $1.gps.count }, recorder.log?.gps.count)
+        XCTAssertEqual(chunks.flatMap(\.points), recorder.route?.points)
+        XCTAssertNil(try store.load(ride.id), "No whole-ride rewrite while recording")
+        recorder.finish(ride)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.journalURL(for: ride.id).path), "Gone once the final files are saved")
+        XCTAssertEqual(try store.load(ride.id)?.finished, true)
+        XCTAssertEqual(store.recoverJournals(), [])
+    }
+
+    /// Coast killed mid-ride: the next launch rebuilds the route and log from the journal, as a partial route, even
+    /// with the last line cut short by the kill.
+    @MainActor
+    func testAKilledRideIsRebuiltFromItsJournal() throws {
+        let store = store()
+        var recorder: RouteRecorder? = RouteRecorder(store: store)
+        let ride = RouteFixture.ride()
+        recorder?.begin(ride.id, at: ride.start, mapping: true)
+        record(recorder!, ride, minutes: 3)
+        recorder?.checkpoint(at: ride.start.addingTimeInterval(4 * 60))
+        let expected = (route: recorder?.route?.points, log: recorder?.log)
+        recorder = nil
+        XCTAssertEqual(try journal(store, ride.id).count, 7, "Every 30 s for 3 minutes, then the last one")
+        let handle = try FileHandle(forWritingTo: store.journalURL(for: ride.id))
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(#"{"r":"\#(ride.id.uuidString)","s":1800000000,"p":[{"t":18"#.utf8))
+        try handle.close()
+
+        let reopened = RouteStore(directory: store.directory, thumbnails: store.thumbnails)
+        XCTAssertEqual(reopened.recoverJournals(), [ride.id])
+        let route = try XCTUnwrap(try reopened.load(ride.id))
+        XCTAssertEqual(route.points, expected.route)
+        XCTAssertTrue(route.partial)
+        let log = try XCTUnwrap(try reopened.loadLog(ride.id))
+        XCTAssertEqual(log.board, expected.log?.board)
+        XCTAssertEqual(log.gps, expected.log?.gps)
+        XCTAssertFalse(log.finished)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.journalURL(for: ride.id).path))
+    }
+
+    /// Thinning and halving drop kept items. The journal then starts over with the whole ride, so a rebuild still
+    /// matches what was recorded.
+    @MainActor
+    func testThinningStartsTheJournalOver() throws {
+        let store = store()
+        let recorder = RouteRecorder(store: store)
+        let ride = RouteFixture.ride()
+        recorder.begin(ride.id, at: ride.start, mapping: false)
+        var board = Snapshot.demo
+        var now = ride.start
+        // Readings every 0.5 s, past the point where the log halves.
+        for _ in 1...(RideLog.maximumSamples + 100) {
+            now += 0.5
+            board.ingest(.speed, [0x28, 0x0a], at: now)
+            recorder.observe(board, at: now)
+        }
+        recorder.checkpoint(at: now.addingTimeInterval(30))
+        XCTAssertLessThan(recorder.log?.board.count ?? .max, RideLog.maximumSamples, "Halved")
+        let chunks = try journal(store, ride.id)
+        XCTAssertLessThan(chunks.count, 10, "Started over after halving")
+        XCTAssertGreaterThan(chunks.first?.board.count ?? 0, 1000, "The first line after halving holds the whole log")
+        XCTAssertEqual(chunks.flatMap(\.board), recorder.log?.board)
+        store.recoverJournals()
+        XCTAssertEqual(try store.loadLog(ride.id)?.board, recorder.log?.board)
+    }
+
+    func testDeletingRoutesRemovesJournals() throws {
+        let store = store()
+        let ride = UUID(), other = UUID()
+        for id in [ride, other] {
+            store.journalLater(RideChunk(rideID: id, start: .now, points: [RouteFixture.point(0, at: 0)]), replacing: true) { _ in }
+        }
+        // The store's queue is serial: this waits for both writes.
+        store.removeJournal(UUID())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.journalURL(for: ride).path))
+        store.deleteRoute(ride)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.journalURL(for: ride).path))
+        store.deleteAllRoutes()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.journalURL(for: other).path), "A journal holds coordinates")
     }
 
     func testLogRecordsOnlyNewFreshSpeedReadings() {

@@ -33,18 +33,24 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>CoastTimetableURL</key>
+	<string></string>
 	<key>CoastTransitRelay</key>
 	<string></string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>comgooglemaps</string>
+	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Detect nearby Boosted remote signals and connect to your board to show battery, speed and mileage, log rides, select a reported ride mode and control Boosted Beams.</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>Coast opens its Apple Watch ride workout when you start a ride on iPhone. Coast doesn’t read Health data on iPhone.</string>
+	<string>Coast can open its Apple Watch workout when a ride starts on iPhone and when you follow a trip on foot or by board, so your Watch keeps showing directions with your wrist down. Each is a Watch setting you can turn off. Coast doesn’t read Health data on iPhone.</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>Coast opens its Apple Watch ride workout when you start a ride on iPhone. Coast doesn’t save Health data on iPhone.</string>
+	<string>Coast can open its Apple Watch workout when a ride starts on iPhone and when you follow a trip on foot or by board, so your Watch keeps showing directions with your wrist down. Each is a Watch setting you can turn off. Coast doesn’t save Health data on iPhone.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Coast uses your location to plan trips from where you are, follow a trip step by step, check for rain when a ride starts, and during recorded rides to show speed on iPhone and Apple Watch, measure distance and map your route. Routes stay on this iPhone.</string>
+	<string>Coast uses your location to plan trips from where you are, give turn-by-turn directions on the route you accepted on iPhone and Apple Watch, also with the screen locked, check for rain when a ride starts, and during recorded rides to show speed, measure distance and map your route. Routes stay on this iPhone.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
@@ -54,6 +60,7 @@
 	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
+		<string>audio</string>
 		<string>bluetooth-central</string>
 		<string>location</string>
 	</array>

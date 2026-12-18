@@ -54,7 +54,18 @@ struct RideExport: Encodable {
     let pulleyTeeth: Int
     let calibration: Double
     let modeSlot: Int?
+    /// Every mode the ride used, in order, with its miles and battery. Nil for a ride in one mode.
+    let segments: [Segment]?
+    /// The forecast temperature at the start, when Coast knew it.
+    let celsius: Double?
     let interrupted: Bool
+
+    struct Segment: Encodable, Equatable {
+        let modeSlot: Int
+        let miles: Double
+        let batteryStart: Int
+        let batteryEnd: Int
+    }
 
     init(_ ride: Ride) {
         startUTC = ride.start.ISO8601Format()
@@ -69,7 +80,21 @@ struct RideExport: Encodable {
         pulleyTeeth = ride.setup.teeth
         calibration = ride.setup.calibration
         modeSlot = ride.mode.map { $0 + 1 }
+        segments = ride.segments.map { parts in
+            parts.indices.map { index in
+                let next = parts.indices.contains(index + 1) ? parts[index + 1] : nil
+                let ticks = max(0, Int64(next?.ticks ?? ride.ticks) - Int64(parts[index].ticks))
+                return Segment(modeSlot: parts[index].mode + 1, miles: ride.setup.miles(ticks: Double(ticks)),
+                               batteryStart: parts[index].battery, batteryEnd: next?.battery ?? ride.remaining)
+            }
+        }
+        celsius = ride.celsius
         interrupted = ride.interrupted
+    }
+
+    /// Mode slots in the order the ride used them, such as "3;5" for Expert then Hyper. For the CSV.
+    static func modes(_ ride: Ride) -> String {
+        (ride.segments?.map(\.mode) ?? ride.mode.map { [$0] } ?? []).map { String($0 + 1) }.joined(separator: ";")
     }
 
     static func json(_ rides: [Ride]) throws -> String {

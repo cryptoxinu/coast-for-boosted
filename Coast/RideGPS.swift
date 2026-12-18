@@ -112,9 +112,6 @@ final class RideGPS: NSObject, @preconcurrency CLLocationManagerDelegate {
     var miles: Double { track?.miles ?? 0 }
     var reliable: Bool { track?.reliable == true }
     var sample: GPSSpeed? { track?.sample }
-    /// The newest fix of this recording, so trip guidance can follow it instead of running a second
-    /// location manager. Cleared when the ride stops.
-    private(set) var latest: CLLocation?
 
     func liveSpeed(at time: Date) -> GPSSpeed? { track?.liveSpeed(at: time) }
 
@@ -177,7 +174,6 @@ final class RideGPS: NSObject, @preconcurrency CLLocationManagerDelegate {
         manager = nil
         track = nil
         fixes = []
-        latest = nil
         waitingForForeground = false
         status = "Off"
     }
@@ -227,10 +223,20 @@ final class RideGPS: NSObject, @preconcurrency CLLocationManagerDelegate {
             pause(manager, reason: reason)
             return
         }
+        record(locations)
+    }
+
+    /// A followed trip's fixes, while this ride waits for the foreground to start its own (Lifecycle M2). Once its
+    /// own updates run they're ignored, so nothing is counted twice.
+    func borrow(_ locations: [CLLocation]) {
+        guard tracking, waitingForForeground else { return }
+        record(locations)
+    }
+
+    private func record(_ locations: [CLLocation]) {
         let now = Date.now
         for point in locations { track?.ingest(point, at: now) }
         fixes.append(contentsOf: locations.suffix(100))
-        if let point = locations.last, point.horizontalAccuracy >= 0 { latest = point }
         if fixes.count > 100 { fixes.removeFirst(fixes.count - 100) }
         status = liveSpeed(at: now) == nil ? "Finding GPS…" : "Recording"
         onUpdate?()

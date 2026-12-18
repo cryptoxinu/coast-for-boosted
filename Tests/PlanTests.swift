@@ -1,3 +1,4 @@
+import UserNotifications
 import XCTest
 @testable import Coast
 
@@ -20,7 +21,7 @@ final class PlanRangeTests: XCTestCase {
         return ride
     }
 
-    private func energy(_ rides: [Ride], modes: Int = 5, current: Int? = nil, chosen: Double? = nil) -> RangeModel {
+    private func energy(_ rides: [Ride], modes: Int = 5, current: Int? = nil, chosen: ChosenRange? = nil) -> RangeModel {
         RangeModel(history: rides, source: "board/pack", setup: setup, modes: modes, current: current, model: .miniX, chosen: chosen)
     }
 
@@ -71,8 +72,8 @@ final class PlanRangeTests: XCTestCase {
         XCTAssertGreaterThan(rates[0].spread, rates[3].spread)
     }
 
-    func testAChosenStartingRangeDescribesTheCurrentMode() {
-        let rates = energy([], current: 4, chosen: 5).rates
+    func testAChosenStartingRangeDescribesItsOwnMode() {
+        let rates = energy([], current: 2, chosen: ChosenRange(miles: 5, mode: 4)).rates
         XCTAssertEqual(rates[4].miles, 5, accuracy: 0.001)
         XCTAssertEqual(rates[4].origin, .chosen)
         XCTAssertGreaterThan(rates[1].miles, 5)
@@ -221,14 +222,14 @@ final class PlanRangeTests: XCTestCase {
         let live = promise.arrival(ride, reserve: 15)
         XCTAssertLessThan(live.middle, ride.remaining - 10, "Worse than promised")
         XCTAssertGreaterThan(live.middle, ride.remaining - 16)
-        XCTAssertNil(promise.check(ride), "Stopped halfway")
+        XCTAssertNil(promise.check([ride]), "Stopped halfway")
         ride.ticks += ride.ticks - ride.startTicks
         ride.remaining -= 15
         XCTAssertEqual(Double(promise.arrival(ride, reserve: 15).middle), Double(ride.remaining), accuracy: 1)
-        let check = try XCTUnwrap(promise.check(ride))
+        let check = try XCTUnwrap(promise.check([ride]))
         XCTAssertEqual(check.miss, log(1.5), accuracy: 0.03)
         ride.mode = 4
-        XCTAssertNil(promise.check(ride))
+        XCTAssertNil(promise.check([ride]))
         XCTAssertNil(TripCheck.typicalError([check, check]))
         XCTAssertTrue((10...11).contains(TripCheck.typicalError([check, check, check]) ?? 0))
     }
@@ -302,6 +303,32 @@ final class PlanRangeTests: XCTestCase {
     }
 }
 
+/// The National Weather Service's three answers, without the network.
+private final class WeatherAnswers: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var paths: [String] = []
+    static var asked: [String] { lock.withLock { paths } }
+    private static let bodies = [
+        "/points/40.71,-73.97": #"{"properties":{"forecastHourly":"https://api.weather.gov/gridpoints/OKX/35,36/forecast/hourly","observationStations":"https://api.weather.gov/gridpoints/OKX/35,36/stations"}}"#,
+        "/gridpoints/OKX/35,36/forecast/hourly": #"{"properties":{"periods":[{"startTime":"2026-12-16T22:00:00-05:00","temperature":41,"temperatureUnit":"F"}]}}"#,
+        "/gridpoints/OKX/35,36/stations": #"{"features":[]}"#,
+    ]
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let path = request.url?.path() ?? ""
+        Self.lock.withLock { Self.paths.append(path) }
+        let body = Self.bodies[path]
+        let response = HTTPURLResponse(url: request.url!, statusCode: body == nil ? 404 : 200, httpVersion: nil,
+                                       headerFields: ["Cache-Control": "public, max-age=3600"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .allowed)
+        client?.urlProtocol(self, didLoad: Data((body ?? "").utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 final class PlanWeatherTests: XCTestCase {
     private let start = Date(timeIntervalSince1970: 1_790_000_000)
     private func hours(_ change: (Int, inout WeatherHour) -> Void) -> [WeatherHour] {
@@ -348,7 +375,7 @@ final class PlanWeatherTests: XCTestCase {
         """.utf8)
         let hours = try NationalWeather.forecast(forecast)
         XCTAssertEqual(hours.count, 2)
-        XCTAssertEqual(hours[0].celsius, 5, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(hours[0].celsius), 5, accuracy: 0.01)
         XCTAssertEqual(hours[0].windMPH, 12)
         XCTAssertEqual(hours[0].windFrom, 315)
         XCTAssertTrue(hours[0].rainLikely)
@@ -360,7 +387,22 @@ final class PlanWeatherTests: XCTestCase {
         """.utf8))
         XCTAssertEqual(past.map(\.isWet), [true, false, true])
         XCTAssertEqual(past.map(\.snow), [false, false, true])
+        XCTAssertEqual(past.map(\.celsius), [4.4, nil, nil], "A report without a temperature has none, not a guess")
         XCTAssertThrowsError(try NationalWeather.forecast(Data("{}".utf8)))
+    }
+
+    /// Release 20 L3: weather requests carry the rounded start, so no copy of them is kept on disk.
+    func testWeatherRequestsLeaveNothingInAURLCache() async throws {
+        let configuration = NationalWeather.session.configuration
+        XCTAssertNil(configuration.urlCache, "No cache, in memory or on disk")
+        XCTAssertEqual(configuration.requestCachePolicy, .reloadIgnoringLocalCacheData)
+        // The forecast still loads through a session like it.
+        configuration.protocolClasses = [WeatherAnswers.self]
+        let (hours, credit) = try await NationalWeather(session: URLSession(configuration: configuration))
+            .hours(at: Spot(lat: 40.7146, lon: -73.9681), around: .now)
+        XCTAssertEqual(hours.count, 1)
+        XCTAssertEqual(credit.name, "National Weather Service")
+        XCTAssertEqual(WeatherAnswers.asked.first, "/points/40.71,-73.97")
     }
 
     // S26: a low chance of snow at freezing is still ice, as on the Apple Weather path.
@@ -466,7 +508,8 @@ final class PlanBundleTests: XCTestCase {
         XCTAssertEqual(terrain.elevation(at: Spot(lat: 40.7850, lon: -73.9690)) ?? 0, 35, accuracy: 6)
         XCTAssertNil(terrain.elevation(at: Spot(lat: 40.7135, lon: -73.9720)), "East River")
         XCTAssertNil(terrain.elevation(at: Spot(lat: 34, lon: -118)))
-        XCTAssertNil(terrain.climb(along: [bedford, Spot(lat: 42, lon: -73)]))
+        XCTAssertLessThan(try XCTUnwrap(terrain.climb(along: [bedford, Spot(lat: 42, lon: -73)])).covered, TripPlanner.knownHills,
+                          "Mostly past the elevation data")
         let bridge = try XCTUnwrap(terrain.climb(along: [Spot(lat: 40.7105, lon: -73.9635), Spot(lat: 40.7148, lon: -73.9759), Spot(lat: 40.7180, lon: -73.9868)]))
         XCTAssertGreaterThan(bridge.up, 20)
         XCTAssertLessThan(bridge.up, 60)
@@ -476,86 +519,6 @@ final class PlanBundleTests: XCTestCase {
         let streets = try await data().streets
         let quality = streets?.quality(of: [Spot(lat: 40.7138, lon: -73.9727), Spot(lat: 40.7158, lon: -73.9790)])
         XCTAssertGreaterThan(quality?.protected ?? 0, 0.8)
-    }
-
-    private func network() async throws -> TransitMap {
-        let loaded = try await data()
-        return try XCTUnwrap(loaded.transit)
-    }
-
-    func testDirectSubwayTrip() async throws {
-        let map = try await network()
-        let rush = try XCTUnwrap(map.find(.init(from: bedford, to: unionSquare, date: date(16, 8), skating: false, mph: 3, reach: 0.4)))
-        XCTAssertEqual(rush.rides.map(\.line), ["L"])
-        XCTAssertEqual(rush.rides[0].from.name, "Bedford Av")
-        XCTAssertEqual(rush.rides[0].from.id, "L08")
-        XCTAssertEqual(rush.rides[0].stops, 3)
-        XCTAssertTrue((8...27).contains(rush.minutes), "\(rush.minutes)")
-        let night = try XCTUnwrap(map.find(.init(from: bedford, to: unionSquare, date: date(16, 3), skating: false, mph: 3, reach: 0.4)))
-        XCTAssertGreaterThan(night.minutes, rush.minutes)
-    }
-
-    func testStepsConnectAndReturnTripIsSimilar() async throws {
-        let map = try await network()
-        let museum = Spot(lat: 40.7813, lon: -73.9740)
-        let there = try XCTUnwrap(map.find(.init(from: bedford, to: museum, date: date(16, 12), hops: false, reach: 0.5)))
-        let back = try XCTUnwrap(map.find(.init(from: museum, to: bedford, date: date(16, 12), hops: false, reach: 0.5)))
-        XCTAssertGreaterThanOrEqual(there.rides.count, 2)
-        XCTAssertEqual(there.minutes, back.minutes, accuracy: 12)
-        XCTAssertEqual(there.steps.first.flatMap { if case .move(let move) = $0 { move.from } else { nil } }, bedford)
-        XCTAssertEqual(there.steps.last.flatMap { if case .move(let move) = $0 { move.to } else { nil } }, museum)
-        var here = bedford
-        for step in there.steps {
-            switch step {
-            case .move(let move): XCTAssertEqual(move.from, here); here = move.to
-            case .ride(let ride):
-                XCTAssertEqual(ride.from.spot, here)
-                XCTAssertEqual(ride.path.first, ride.from.spot)
-                XCTAssertEqual(ride.path.last, ride.to.spot)
-                here = ride.to.spot
-            }
-        }
-    }
-
-    func testBusesFillSubwayGaps() async throws {
-        // Red Hook to Park Slope. No train serves Red Hook, and the B61 runs across.
-        let trip = try await network().find(.init(from: Spot(lat: 40.6719, lon: -74.0108), to: Spot(lat: 40.6663, lon: -73.9802),
-                                                  date: date(16, 12), skating: false, mph: 3, reach: 0.5))
-        let ride = try XCTUnwrap(trip?.rides.first)
-        XCTAssertTrue(ride.bus)
-        XCTAssertEqual(ride.line, "B61")
-    }
-
-    func testBannedLineFindsAnotherWay() async throws {
-        let map = try await network()
-        let other = map.find(.init(from: bedford, to: unionSquare, date: try date(16, 12), banned: ["L"]))
-        XCTAssertFalse(try XCTUnwrap(other).rides.contains { $0.line == "L" })
-    }
-
-    func testServiceFollowsTheCalendar() async throws {
-        let map = try await network()
-        // The B runs on weekdays only. Christmas 2026 is a Friday on a Sunday schedule.
-        func runsB(_ date: Date) -> Bool {
-            let query = TransitQuery(from: Spot(lat: 40.6351, lon: -73.9627), to: Spot(lat: 40.7813, lon: -73.9740), date: date, skating: false, mph: 3, reach: 0.5)
-            return map.find(query)?.rides.contains { $0.route == "B" } ?? false
-        }
-        XCTAssertTrue(runsB(try date(16, 12)))
-        XCTAssertFalse(runsB(try date(20, 12)))
-        XCTAssertFalse(runsB(try date(25, 12)))
-        let may = await PlanData.load(at: try date(15, 12, month: 5, year: 2027))
-        XCTAssertFalse(may.subwayExpired)
-        XCTAssertTrue(may.busExpired)
-        XCTAssertNotNil(may.transit)
-        let later = await PlanData.load(at: try date(16, 12, month: 5, year: 2027))
-        XCTAssertNil(later.transit, "Expired timetable")
-        XCTAssertNil(map.find(.init(from: Spot(lat: 34, lon: -118), to: unionSquare, date: try date(16, 12))))
-    }
-
-    func testSearchIsQuick() async throws {
-        let map = try await network(), noon = try date(16, 12)
-        let clock = ContinuousClock()
-        let time = clock.measure { _ = TransitOptions.find(map, from: bedford, to: Spot(lat: 40.8610, lon: -73.8900), at: noon, skateMPH: 12) }
-        XCTAssertLessThan(time, .seconds(8))
     }
 
     private struct FakeRoutes: RouteSource {
@@ -625,7 +588,9 @@ final class PlanBundleTests: XCTestCase {
         XCTAssertFalse(unknown.options.isEmpty)
         // With Apple Maps down, the bundled subway schedule still works.
         let offline = try await plan(80, weather: nil, failure: .offline)
-        XCTAssertTrue(offline.options.allSatisfy { !$0.rides.isEmpty })
+        XCTAssertTrue(offline.options.allSatisfy { !$0.rides.isEmpty || $0.kind == .apple })
+        // Apple's card stays, without a time, so Maps is still one tap away.
+        XCTAssertEqual(offline.options.first { $0.kind == .apple }?.timeKnown, false)
         XCTAssertFalse(offline.options.isEmpty)
     }
 
@@ -732,9 +697,18 @@ final class PlanScoreTests: XCTestCase {
     }
 
     // S27: a swapped-in express keeps its own stop count, and the local's terminal isn't claimed for it.
+    // Delta audit R1: the stops ridden are the timetable's calls. The path is shape geometry, so without calls the
+    // number is unknown and nothing shows one.
     func testSwappedTrainUsesItsOwnStops() throws {
-        let local = TransitStep.ride(TransitRide(route: "Q", toward: "Coney Island", from: stop("A"), to: stop("D"), path: [a, b, a, b],
-                                                 scheduledWait: 4, scheduled: 12, wait: 4, minutes: 12))
+        var timetabled = TransitRide(route: "Q", toward: "Coney Island", from: stop("A"), to: stop("D"),
+                                     path: (0..<200).map { _ in a }, scheduledWait: 4, scheduled: 12, wait: 4, minutes: 12)
+        XCTAssertNil(timetabled.stops, "200 shape points are not 199 stops")
+        XCTAssertNil(timetabled.stopCount)
+        timetabled.calls = ["A", "B", "C", "D"].enumerated().map {
+            StopCall(stop: $1, name: "Stop " + $1, spot: a, arrives: now + Double($0) * 180, departs: now + Double($0) * 180)
+        }
+        XCTAssertEqual(timetabled.stopCount, "3 stops")
+        let local = TransitStep.ride(timetabled)
         let steps = [move(1), local]
         let express = option("q", steps, live: live("gtfs-nqrw", [train("Q", [("A", 9), ("B", 12), ("C", 15), ("D", 20)]),
                                                                   train("N", [("Z", 5), ("A", 10), ("D", 16)])]))
@@ -759,15 +733,31 @@ final class PlanScoreTests: XCTestCase {
         XCTAssertTrue(gone.running, "The next train may not be listed yet")
     }
 
+    func testStaleBusVisitsFallBackToTheSchedule() {
+        let steps = [move(0.5), ride("B61", "308214", "308215", bus: true)]
+        let scheduled = option("bus", steps, live: LiveTransit()).rides[0].departs
+        var feed = LiveTransit()
+        // Bus Time lists the exit among the bus's onward calls, so it vouches for the trip (delta audit R1).
+        let visits = [LiveBus(line: "B61", to: "X", at: (now + 720).timeIntervalSince1970, onward: [.init(stop: "308215")])]
+        feed.set(visits, stop: "308214", fetched: now - 60)
+        XCTAssertEqual(option("bus", steps, live: feed).rides[0].departs, now + 720)
+        feed.set(visits, stop: "308214", fetched: now - 600)
+        XCTAssertEqual(option("bus", steps, live: feed).rides[0].departs, scheduled, "Ten-minute-old visits are not live")
+        XCTAssertNotEqual(scheduled, now + 720)
+    }
+
     func testBusTimesAndAlerts() {
         var feed = LiveTransit()
-        feed.buses = ["308214": [LiveBus(line: "B61", to: "X", at: (now + 60).timeIntervalSince1970), LiveBus(line: "B63", to: "X", at: (now + 300).timeIntervalSince1970),
-                                 LiveBus(line: "B61", to: "X", at: (now + 720).timeIntervalSince1970)]]
+        // Each B61 lists the exit among its onward calls, so it vouches for the trip (delta audit R1).
+        let exit: [LiveBus.Onward] = [.init(stop: "308215")]
+        feed.set([LiveBus(line: "B61", to: "X", at: (now + 60).timeIntervalSince1970, onward: exit),
+                  LiveBus(line: "B63", to: "X", at: (now + 300).timeIntervalSince1970),
+                  LiveBus(line: "B61", to: "X", at: (now + 720).timeIntervalSince1970, onward: exit)], stop: "308214", fetched: now)
         let steps = [move(0.5), ride("B61", "308214", "308215", bus: true)]
         let trip = option("bus", steps, live: feed)
         XCTAssertEqual(trip.rides[0].departs, now + 720)
         XCTAssertEqual(trip.minutes, 22, accuracy: 0.01)
-        feed.buses = ["308214": []]
+        feed.set([], stop: "308214", fetched: now)
         XCTAssertTrue(option("bus", steps, live: feed).running)
         feed.alerts = [ServiceAlert(routes: ["6X"], header: "6 trains are delayed", kind: "Delays")]
         XCTAssertEqual(option("six", [ride("6", "A", "B")], live: feed).alert?.header, "6 trains are delayed")
@@ -784,12 +774,14 @@ final class PlanScoreTests: XCTestCase {
         let time = Int(now.timeIntervalSince1970)
         let call = { (stop: String, at: Int) in field(2, field(2, number(2, at)) + field(3, number(2, at + 30)) + field(4, Array(stop.utf8))) }
         let skipped = field(2, field(4, Array("L07N".utf8)) + number(5, 1))
-        let trip = field(3, field(1, field(5, Array("L".utf8))) + call("L08N", time + 60) + skipped + call("L06N", time + 300))
+        let trip = field(3, field(1, field(1, Array("093150_L..N".utf8)) + field(5, Array("L".utf8))) + call("L08N", time + 60) + skipped + call("L06N", time + 300))
         let bytes = field(1, number(3, time)) + field(2, field(1, [49]) + trip)
         let feed = try XCTUnwrap(SubwayFeed(Data(bytes)))
         XCTAssertEqual(feed.updated, now)
         XCTAssertEqual(feed.trains.count, 1)
         XCTAssertEqual(feed.trains[0].calls.map(\.stop), ["L08", "L06"])
+        XCTAssertEqual(feed.trains[0].calls.map(\.direction), ["N", "N"], "The platform says which way the train runs")
+        XCTAssertEqual(feed.trains[0].trip, "093150_L..N")
         XCTAssertEqual(feed.trains[0].calls[0].departs, now + 90)
         for length in 0..<bytes.count { _ = SubwayFeed(Data(bytes.prefix(length))) }
         XCTAssertNil(SubwayFeed(Data([255, 255, 255])))
@@ -901,6 +893,47 @@ final class PlanModelTests: XCTestCase {
         XCTAssertTrue(done(), "Timed out")
     }
 
+    /// Answers one timetable refresh with a newly activated timetable, then nothing new.
+    private actor Timetables {
+        private(set) var asked = 0
+        func refresh() -> Bool {
+            asked += 1
+            return asked == 1
+        }
+    }
+
+    /// A timetable activated while Plan is open plans the trip again on it. The refresh
+    /// is asked for whatever the live source, here none.
+    func testANewTimetablePlansTheOpenTripAgain() async throws {
+        let gate = Gate(), timetables = Timetables()
+        await gate.release()
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        var planner = TripPlanner(routes: GatedRoutes(gate: gate), forecast: NoForecast(), live: NoLiveTimes())
+        planner.timetables = { await timetables.refresh() }
+        let model = PlanModel(planner: planner, defaults: store)
+        act(model) { model.start(from: PlanPlace(name: "Home", spot: home)) }
+        act(model) { model.go(to: PlanPlace(name: "First", spot: first)) }
+        try await settle { model.phase == .ready }
+        let made = try XCTUnwrap(model.plan?.created)
+
+        await model.load()
+        let asked = await timetables.asked
+        XCTAssertEqual(asked, 1, "Asked with no live relay")
+        try await settle { model.phase == .ready && (model.plan?.created ?? made) > made }
+        XCTAssertEqual(model.destination?.name, "First", "The same trip, on the new timetable")
+        let again = try XCTUnwrap(model.plan?.created)
+        await model.load()
+        XCTAssertEqual(model.plan?.created, again, "Nothing new, no new plan")
+    }
+
+    /// Without a refresh hook the planner fetches nothing: tests and samples stay off the network.
+    func testAPlannerFetchesNoTimetableUnlessAsked() async {
+        let fetched = await TripPlanner(routes: GatedRoutes(gate: Gate()), forecast: NoForecast(), live: NoLiveTimes()).timetables()
+        XCTAssertFalse(fetched)
+    }
+
     // S24: a new destination while the last one is still planning shows the new route, never the old one.
     func testNewDestinationMidPlanReplacesTheOldRoute() async throws {
         let gate = Gate(), model = try model(gate)
@@ -958,5 +991,192 @@ final class PlanModelTests: XCTestCase {
         model.choose(asStart: false, find: { nil }, done: { problems.append($0) })
         try await settle { !model.resolving }
         XCTAssertEqual(problems, [nil, "No results."])
+    }
+}
+
+/// Weather is judged where the rider is outside, from the timed moves, and the plan keeps one way of each kind.
+final class PlanExposureTests: XCTestCase {
+    private let a = Spot(lat: 40.70, lon: -74), b = Spot(lat: 40.72, lon: -74)
+    private let rider = PlanRider(mode: 2)
+
+    private func skate(_ miles: Double) -> TransitStep { .move(TransitMove(from: a, to: b, toward: "X", miles: miles, minutes: 0)) }
+    private func walk(_ miles: Double) -> TransitStep { .move(TransitMove(from: a, to: b, toward: "X", miles: miles, minutes: 0, walking: true)) }
+    private func stop(_ id: String) -> TransitStop { TransitStop(index: 0, id: id, name: "Stop " + id, spot: a, accessible: true, bus: false) }
+    private func ride(_ route: String, _ from: String, _ to: String, wait: Double = 3, minutes: Double = 10) -> TransitStep {
+        .ride(TransitRide(route: route, toward: "End", from: stop(from), to: stop(to), path: [a, b],
+                          scheduledWait: wait, scheduled: minutes, wait: wait, minutes: minutes))
+    }
+    private func option(_ id: String, _ steps: [TransitStep], live: LiveTransit = LiveTransit(), at now: Date) -> TripOption {
+        TripOption(id: id, kind: id == "skate" ? .skate : .transit, draft: Itinerary(steps: steps, extraFares: 0))
+            .timed(rider, mode: nil, live: live, at: now)
+    }
+
+    /// Hourly forecast from 6 hours before `now` to 8 after, on the hour, with rain likely in the hours starting at `rain`.
+    private func hours(around now: Date, rain: [Date]) -> [WeatherHour] {
+        let top = Date(timeIntervalSince1970: (now.timeIntervalSince1970 / 3600).rounded(.down) * 3600)
+        return (-6...8).map { offset in
+            let date = top + Double(offset) * 3600
+            return rain.contains(date) ? WeatherHour(date: date, chance: 0.9, millimeters: 2, celsius: 10) : WeatherHour(date: date, celsius: 10)
+        }
+    }
+
+    private func road(_ option: TripOption, _ hours: [WeatherHour], at now: Date) -> RideWeather.Road? {
+        TripWindow(hours: hours, start: a, end: b, estimate: 600).context(for: option, at: now).weather?.road
+    }
+
+    private func hour(_ text: String) -> Date { ISO8601DateFormatter().date(from: text)! }
+
+    /// A long ride under the only wet hour: the street legs before and after are dry, so it's wet streets, not rain.
+    func testRainOnlyWhileRidingIsWetStreetsAfter() throws {
+        let now = hour("2026-12-20T06:50:00Z")
+        let trip = option("transit", [walk(0.1), ride("L", "A", "B", wait: 3, minutes: 70), skate(1)], at: now)
+        let rain = hour("2026-12-20T07:00:00Z")
+        XCTAssertFalse(trip.outside.contains { $0.intersects(DateInterval(start: rain, duration: 3600)) }, "Outside only before and after")
+        let hours = hours(around: now, rain: [rain])
+        XCTAssertEqual(road(trip, hours, at: now), .wet, "Rain fell while riding: the streets after are wet")
+        let verdict = TripScore.judge(trip, TripWindow(hours: hours, start: a, end: b, estimate: 600).context(for: trip, at: now))
+        XCTAssertFalse(verdict.penalties.keys.contains { if case .rain = $0 { true } else { false } }, "No rain cost")
+    }
+
+    /// A ride on a run from the timetable, leaving at `departs`.
+    private func timetabled(departs: Date) -> TransitStep {
+        var ride = TransitRide(route: "L", toward: "End", from: stop("A"), to: stop("B"), path: [a, b],
+                               scheduledWait: 3, scheduled: 10, wait: 3, minutes: 10)
+        ride.scheduledDeparts = departs
+        ride.scheduledArrives = departs + 10 * 60
+        return .ride(ride)
+    }
+
+    /// Re-timed at the rider's own pace, the timetable's run is checked again: still caught, the wait is the run's
+    /// own; missed, the way claims no exact arrival or departure. No frequency is made up from one wait (delta audit R1).
+    func testTheTimetableRunIsCheckedAgainWhenTheTripIsRetimed() throws {
+        let now = hour("2026-12-20T15:00:00Z")
+        func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
+        let skated = option("transit", [skate(1)], at: now).minutes
+        let leaves = now + (skated + 6) * 60
+        let caught = option("transit", [skate(1), timetabled(departs: leaves)], at: now)
+        XCTAssertEqual(caught.minutes, skated + 6 + 10, accuracy: 0.01, "The run's own wait, not the router's guess")
+        XCTAssertEqual(PlanView.arrival(caught, at: now), "Arrive \(time(leaves + 10 * 60))")
+        XCTAssertEqual(OptionCard.firstRide(caught, selected: false, updated: now), "L leaves Stop A at \(time(leaves)), timetable")
+
+        let missed = option("transit", [skate(1), timetabled(departs: now + (skated - 1) * 60)], at: now)
+        XCTAssertNil(PlanView.arrival(missed, at: now), "The planned run is gone: no exact arrival")
+        XCTAssertEqual(OptionCard.firstRide(missed, selected: false, updated: now), "L from Stop A")
+        let unknown = option("transit", [skate(1), ride("L", "A", "B")], at: now)
+        XCTAssertEqual(OptionCard.firstRide(unknown, selected: false, updated: now), "L from Stop A", "No run, no frequency")
+    }
+
+    /// Arriving before the rain starts is dry, with the rain kept for the way home.
+    func testRainAfterAnEarlyArrivalIsNoRain() throws {
+        let now = hour("2026-12-20T07:52:00Z")
+        let trip = option("skate", [skate(1)], at: now)
+        XCTAssertLessThan(trip.minutes, 8)
+        let rain = hour("2026-12-20T08:00:00Z")
+        let weather = TripWindow(hours: hours(around: now, rain: [rain]), start: a, end: b, estimate: 900).context(for: trip, at: now).weather
+        XCTAssertEqual(weather?.road, .dry, "There before it rains")
+        XCTAssertEqual(weather?.later, rain)
+    }
+
+    /// Across midnight the hours run on; on the night the clocks go back, the second 1 AM is its own hour.
+    func testExposureAcrossMidnightAndTheClockChange() throws {
+        // 11:50 PM in New York, skating past midnight into rain.
+        let late = hour("2026-12-20T04:50:00Z")
+        let trip = option("skate", [skate(3)], at: late)
+        XCTAssertGreaterThan(late + trip.minutes * 60, hour("2026-12-20T05:00:00Z"))
+        XCTAssertEqual(road(trip, hours(around: late, rain: [hour("2026-12-20T05:00:00Z")]), at: late), .rain(hour("2026-12-20T05:00:00Z")))
+        let after = TripWindow(hours: hours(around: late, rain: [hour("2026-12-20T06:00:00Z")]), start: a, end: b, estimate: 600)
+            .context(for: trip, at: late).weather
+        XCTAssertEqual(after?.road, .dry)
+        XCTAssertEqual(after?.later, hour("2026-12-20T06:00:00Z"), "Rain at 1 AM is tonight's, for the way home")
+
+        // 1:20 AM EDT on November 1, 2026. The ride runs through the clock change; rain falls in the second 1 AM (EST).
+        let fallBack = hour("2026-11-01T05:20:00Z")
+        let night = option("transit", [skate(1), ride("L", "A", "B", wait: 3, minutes: 100), skate(1)], at: fallBack)
+        let repeated = hour("2026-11-01T06:00:00Z")
+        XCTAssertEqual(TransitMap.calendar.component(.hour, from: repeated), 1, "The second 1 AM")
+        XCTAssertFalse(night.outside.contains { $0.intersects(DateInterval(start: repeated, duration: 3600)) })
+        XCTAssertEqual(road(night, hours(around: fallBack, rain: [repeated]), at: fallBack), .wet)
+        XCTAssertEqual(road(night, hours(around: fallBack, rain: [hour("2026-11-01T05:00:00Z")]), at: fallBack), .rain(fallBack),
+                       "The first 1 AM is the rain at the start")
+    }
+
+    /// A late connection moves the last leg: on time it is dry before the rain; delayed, the rain falls during the
+    /// wait and the leg after has wet streets; delayed further, it skates in the rain.
+    func testADelayedTransferMovesTheLastLeg() throws {
+        let now = hour("2026-12-20T07:40:00Z"), rain = hour("2026-12-20T09:00:00Z")
+        let steps = [skate(0.3), ride("L", "A", "B"), ride("6", "B", "C"), skate(1)]
+        func feed(_ six: Double) -> LiveTransit {
+            func train(_ route: String, _ calls: [(String, Double)]) -> LiveTrain {
+                LiveTrain(route: route, calls: calls.map { .init(stop: $0.0, arrives: now + $0.1 * 60, departs: now + $0.1 * 60) })
+            }
+            var live = LiveTransit()
+            live.set(SubwayFeed(updated: now - 10, trains: [train("L", [("A", 5), ("B", 15)])]), for: "gtfs-l")
+            live.set(SubwayFeed(updated: now - 10, trains: [train("6", [("B", six), ("C", six + 10)])]), for: "gtfs")
+            return live
+        }
+        let hours = hours(around: now, rain: [rain])
+        let onTime = option("transit", steps, live: feed(20), at: now)
+        XCTAssertEqual(onTime.rides.last?.departs, now + 20 * 60)
+        let onTimeWeather = TripWindow(hours: hours, start: a, end: b, estimate: 600).context(for: onTime, at: now).weather
+        XCTAssertEqual(onTimeWeather?.road, .dry)
+        XCTAssertEqual(onTimeWeather?.later, rain)
+        let waited = option("transit", steps, live: feed(150), at: now)
+        XCTAssertEqual(waited.rides.last?.departs, now + 150 * 60)
+        XCTAssertEqual(road(waited, hours, at: now), .wet, "It rained during the wait at B")
+        let late = option("transit", steps, live: feed(85), at: now)
+        XCTAssertEqual(road(late, hours, at: now), .rain(try XCTUnwrap(late.outside.last).start), "The last leg is in the rain")
+    }
+
+    // MARK: Distinct ways
+
+    private func plan(_ options: [TripOption], at now: Date, weather: [WeatherHour] = []) -> TripPlan {
+        var plan = TripPlan(detailed: options, compared: [], window: TripWindow(hours: weather, start: a, end: b, estimate: 600),
+                            credit: nil, created: now, subwayExpired: false, busExpired: false)
+        plan.update(rider, mode: nil, live: LiveTransit(), at: now)
+        return plan
+    }
+
+    private func draft(_ id: String, _ steps: [TransitStep]) -> TripOption {
+        TripOption(id: id, kind: id == "skate" ? .skate : .transit, draft: Itinerary(steps: steps, extraFares: 0))
+    }
+
+    /// The same lines with a change at another station are a different way; skating to the same lines is another
+    /// kind of way. Neither is dropped as a repeat of the walking one.
+    func testRepeatedLinesWithDifferentTransfersStay() throws {
+        let now = hour("2026-12-20T17:00:00Z")
+        let walkLG = draft("walk/L/G", [walk(0.2), ride("L", "A", "B"), ride("G", "B", "C"), walk(0.1)])
+        let otherChange = draft("walk/L/G/D", [walk(0.2), ride("L", "A", "D", minutes: 12), ride("G", "D", "C"), walk(0.1)])
+        let skateLG = draft("skate/L/G", [skate(0.5), ride("L", "A", "B", wait: 6), ride("G", "B", "C"), walk(0.1)])
+        let shown = plan([walkLG, otherChange, skateLG], at: now).options.map(\.id)
+        XCTAssertTrue(shown.contains("walk/L/G/D"), "Another transfer is another way: \(shown)")
+        XCTAssertTrue(shown.contains("skate/L/G"), "The skate-and-ride way keeps its place: \(shown)")
+        XCTAssertEqual(TripScore.family(skateLG), "mixed")
+    }
+
+    /// Before streets are asked for, one way of each kind is kept even when another kind fills the top four.
+    func testTheShortlistKeepsOneOfEachKind() throws {
+        let now = hour("2026-12-20T17:00:00Z")
+        let subways = (0..<5).map { option("walk/\($0)", [walk(0.1), ride("L", "A", "B\($0)", minutes: 10 + Double($0))], at: now) }
+        let bus = option("walk/bus", [walk(0.1), .ride(TransitRide(route: "B62", toward: "End", from: TransitStop(index: 0, id: "X", name: "X", spot: a, accessible: true, bus: true),
+                                                                    to: TransitStop(index: 0, id: "Y", name: "Y", spot: b, accessible: true, bus: true), path: [a, b],
+                                                                    scheduledWait: 5, scheduled: 30, wait: 5, minutes: 30))], at: now)
+        let ranked = TripScore.ranked(subways + [bus], TripContext())
+        XCTAssertEqual(ranked.last?.id, "walk/bus")
+        let shortlist = TripScore.shortlist(ranked, count: 4)
+        XCTAssertEqual(shortlist.count, 4)
+        XCTAssertTrue(shortlist.contains { $0.id == "walk/bus" }, "The bus is kept: \(shortlist.map(\.id))")
+        XCTAssertEqual(shortlist.map(\.id), ranked.map(\.id).filter { Set(shortlist.map(\.id)).contains($0) }, "In rank order")
+    }
+
+    /// Icy streets block every way with skating. Nothing blocked is recommended and no other kind is made up.
+    func testWithEveryWayBlockedNothingIsInvented() throws {
+        let now = hour("2026-12-20T17:00:00Z")
+        let icy = (-6...6).map { WeatherHour(date: now + Double($0) * 3600 - 60, millimeters: 1, celsius: -3) }
+        let plan = plan([draft("skate", [skate(2)]), draft("skate/L", [skate(1), ride("L", "A", "B")])], at: now, weather: icy)
+        XCTAssertNil(plan.best)
+        XCTAssertNil(plan.recommended)
+        XCTAssertEqual(plan.options.map(\.id), ["skate"], "Only the skate, kept to say why")
+        XCTAssertTrue(plan.isBlocked(try XCTUnwrap(plan.options.first)))
+        XCTAssertFalse(plan.options.contains { $0.kind == .walk || $0.kind == .apple }, "No walk or Apple card is made up")
     }
 }

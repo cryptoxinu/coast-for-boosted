@@ -171,15 +171,49 @@ struct BatteryView: View {
 
     /// The board doesn't report range. Rated is the original Boosted app's formula; Coast's figure learns from rides.
     static func footer(reserve: Int) -> String {
-        "Learns from every ride, recorded or not. Open Coast before and after riding, or keep it connected. " +
-            "Rated is the original Boosted figure for stock wheels. Both stop at your \(reserve)% reserve."
+        "Learns from your rides. Rated is Boosted’s original figure for stock wheels. Both stop at your \(reserve)% reserve."
     }
 
-    /// "Precise · 4 rides, 11 trips", or "Not yet" before any ride or trip counts.
+    static let learnedTitle = "Learned from"
+
+    /// "4 rides, 11 trips · Precise", or "Not yet" before any ride or trip counts.
     static func calibration(_ estimate: RangeEstimate) -> String {
         let counts = [(estimate.rides, "ride"), (estimate.trips, "trip")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
-        return counts.isEmpty ? "Not yet" : estimate.confidence.rawValue + " · " + counts.joined(separator: ", ")
+        return counts.isEmpty ? "Not yet" : counts.joined(separator: ", ") + " · " + estimate.confidence.rawValue
     }
+
+    /// The full-charge range Coast starts from: "≈12.5 mi in Expert (automatic)", or the owner's own "11 mi in Pro".
+    static func startingRange(_ miles: String, unit: String, mode: String, automatic: Bool) -> String {
+        automatic ? "≈\(miles) \(unit) in \(mode) (automatic)" : "\(miles) \(unit) in \(mode)"
+    }
+
+    /// The same word as "below reserve" on the Plan.
+    static func reserveTitle(_ reserve: Int) -> String { "Reserve, \(reserve)%" }
+
+    /// A full-charge range the owner sets by hand, kept with the mode it describes. Automatic shows what the model uses.
+    @ViewBuilder private var startingRange: some View {
+        if let chosen = p.chosenRange {
+            Stepper(value: Binding(get: { chosen.miles }, set: { session.prefs.choose(ChosenRange(miles: $0, mode: chosen.mode)) }),
+                    in: Preferences.chosenMiles, step: 0.5) {
+                LabeledContent("Starting range", value: Self.startingRange(p.number(chosen.miles), unit: p.unit,
+                                                                           mode: Snapshot.modes[chosen.mode], automatic: false))
+            }
+            Button("Reset to automatic") { session.prefs.choose(nil) }
+        } else {
+            // Mild weather and inside the stepper's own range, so a first tap never bakes in the season or saves a
+            // value the garage check rejects.
+            let automatic = session.automaticRange
+            Stepper(value: Binding(get: { (automatic.miles * 2).rounded() / 2 },
+                                   set: { session.prefs.choose(ChosenRange(miles: $0, mode: automatic.mode)) }),
+                    in: Preferences.chosenMiles, step: 0.5) {
+                LabeledContent("Starting range", value: Self.startingRange(p.number(automatic.miles), unit: p.unit,
+                                                                           mode: Snapshot.modes[automatic.mode], automatic: true))
+            }
+        }
+    }
+
+    /// The range Coast's own fit has kept, not a pack health reading: Coast can't read the cells.
+    static let keptTitle = "Range kept"
 
     /// "97% of first month". Nil until the model has a month of history to compare with.
     static func health(_ model: RangeModel) -> String? {
@@ -198,14 +232,20 @@ struct BatteryView: View {
                         LabeledContent("Rated", value: "\(p.number(rated)) \(p.unit)")
                     }
                     LabeledContent("Full charge", value: "\(p.number(estimate.full)) \(p.unit)")
-                    LabeledContent("Calibration", value: Self.calibration(estimate))
-                    if let health = Self.health(session.rangeModel) { LabeledContent("Battery health", value: health) }
+                    LabeledContent(Self.learnedTitle, value: Self.calibration(estimate))
+                    if let learned = estimate.learned {
+                        LabeledContent("Last learned", value: learned.formatted(.relative(presentation: .named)))
+                    }
+                    if let health = Self.health(session.rangeModel) { LabeledContent(Self.keptTitle, value: health) }
                 }
             } footer: {
                 if let estimate {
                     Text(Self.footer(reserve: p.reserve))
                 }
             }
+            Section {
+                startingRange
+            } footer: { Text("Used until Coast learns from your rides.") }
             if let first = session.chargeHistory.points.first, let last = session.chargeHistory.points.last {
                 Section {
                     LabeledContent("Observed charge", value: "\(first.percent)% → \(last.percent)%")
@@ -240,7 +280,7 @@ struct BatteryView: View {
                 } header: { Text("\(p.metric ? "Kilometers" : "Miles") per 10%") }
             }
             Section {
-                Stepper("Low-battery level, \(p.reserve)%", value: $session.prefs.reserve, in: 0...50, step: 5)
+                Stepper(Self.reserveTitle(p.reserve), value: $session.prefs.reserve, in: 0...50, step: 5)
             }
         }.navigationTitle("Battery & range").navigationBarTitleDisplayMode(.inline)
     }
@@ -275,6 +315,7 @@ struct LowBatteryAlertToggle: View {
 
 /// Advanced: what the pack reports, and readings the rider took elsewhere.
 struct BatteryLog: View {
+    static let footer = "Coast can’t read cell voltages. Enter them from another tool."
     @Bindable var session: BoardSession
     @State private var balance = ""
     private var reading: Int? { Int(balance).flatMap { (0...5000).contains($0) ? $0 : nil } }
@@ -302,7 +343,7 @@ struct BatteryLog: View {
                     LabeledContent(item.date.formatted(date: .abbreviated, time: .shortened), value: "\(item.millivolts) mV")
                         .swipeActions { Button("Delete", role: .destructive) { session.prefs.balanceNotes.removeAll { $0.id == item.id } } }
                 }
-            } footer: { Text("Coast can’t measure battery health.") }
+            } footer: { Text(Self.footer) }
         }.navigationTitle("Battery log").navigationBarTitleDisplayMode(.inline)
     }
 }

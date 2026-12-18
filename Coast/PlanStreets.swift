@@ -11,6 +11,15 @@ struct Spot: Hashable, Codable, Sendable {
         let east = (other.lon - lon) * 111_320 * cos((lat + other.lat) / 2 * .pi / 180)
         return hypot(east, (other.lat - lat) * 110_540)
     }
+    /// Metres to the nearest point of the segment from `a` to `b`.
+    func meters(toSegment a: Spot, _ b: Spot) -> Double {
+        let kx = 111_320 * cos(lat * .pi / 180), ky = 110_540.0
+        let ax = (a.lon - lon) * kx, ay = (a.lat - lat) * ky
+        let dx = (b.lon - a.lon) * kx, dy = (b.lat - a.lat) * ky
+        let length = dx * dx + dy * dy
+        let t = length > 0 ? min(1, max(0, -(ax * dx + ay * dy) / length)) : 0
+        return hypot(ax + t * dx, ay + t * dy)
+    }
     /// Degrees clockwise from north.
     func bearing(to other: Spot) -> Double {
         let east = (other.lon - lon) * cos(lat * .pi / 180)
@@ -199,51 +208,144 @@ struct RoadScore: Equatable, Sendable {
     }
 }
 
-/// NYC DOT bike routes and pavement ratings, packed by Tools/PlanData/build.py.
+/// Road safety, 0 to 100, for the skated part of a trip: how much of it runs beside traffic without a lane.
+/// An exposure measure from street data, not crash risk. A project choice.
+///
+///     score = 100·separated + 88·painted lane on a quiet street + 80·quiet street + 50·painted lane on a busy street
+///             + 15·busy street without a lane
+struct RoadSafety: Equatable, Sendable {
+    /// Greenway or protected lane, beside busy traffic or not.
+    var separated = 0.0
+    var quietLane = 0.0
+    var busyLane = 0.0
+    var busyNoLane = 0.0
+    /// A quiet street without a lane, and any stretch with no match at all.
+    var quiet: Double { max(0, 1 - separated - quietLane - busyLane - busyNoLane) }
+    var busy: Double { busyLane + busyNoLane }
+
+    /// Legs weighted by their miles.
+    static func blend(_ legs: [(safety: RoadSafety, miles: Double)]) -> RoadSafety? {
+        let length = legs.reduce(0) { $0 + $1.miles }
+        guard length > 0 else { return nil }
+        return legs.reduce(RoadSafety()) { sum, leg in
+            let w = leg.miles / length
+            return RoadSafety(separated: sum.separated + leg.safety.separated * w, quietLane: sum.quietLane + leg.safety.quietLane * w,
+                              busyLane: sum.busyLane + leg.safety.busyLane * w, busyNoLane: sum.busyNoLane + leg.safety.busyNoLane * w)
+        }
+    }
+}
+
+struct SafetyScore: Equatable, Sendable {
+    enum Grade: String, Sendable { case calm = "Calm", mixed = "Mixed", busy = "Busy" }
+
+    let value: Int
+    let safety: RoadSafety
+    /// The share of the skated distance with street data, as for `RoadScore`.
+    let coverage: Double
+
+    init(_ safety: RoadSafety, coverage: Double = 1) {
+        self.safety = safety
+        self.coverage = min(1, max(0, coverage))
+        let score = 100 * safety.separated + 88 * safety.quietLane + 80 * safety.quiet + 50 * safety.busyLane + 15 * safety.busyNoLane
+        value = Int(min(100, max(0, score)).rounded())
+    }
+
+    var grade: Grade {
+        switch value {
+        case 80...: .calm
+        case 55..<80: .mixed
+        default: .busy
+        }
+    }
+
+    /// One short line when the mix is worth knowing. Nil for an ordinary mix.
+    var note: String? {
+        if safety.busyNoLane >= 0.5 { return "Mostly busy roads without bike lanes." }
+        if safety.busyNoLane >= 0.25 { return "Some busy roads without bike lanes." }
+        if safety.separated >= 0.6 { return "Mostly protected lanes." }
+        return nil
+    }
+
+    /// "Road safety 22, Busy. Mostly busy roads without bike lanes."
+    var spoken: String { "Road safety \(value), \(grade.rawValue)." + (note.map { " " + $0 } ?? "") }
+}
+
+/// About 40 m of a route: its surface for road quality, and its lane and traffic for road safety.
+struct Stretch: Equatable, Sendable {
+    enum Lane: Equatable, Sendable { case separated, painted, none }
+    let meters: Double
+    let surface: StreetKind
+    /// From the bike lanes only, so poor asphalt doesn't erase a lane.
+    let lane: Lane
+    /// Beside a truck route, a street posted 30 mph or more, or a Vision Zero priority corridor.
+    let busy: Bool
+}
+
+/// NYC DOT bike routes, pavement ratings and busy roads, packed by Tools/PlanData/build.py.
 struct StreetMap: Sendable {
     let lines: [StreetKind: [[Spot]]]
-    private struct Piece: Sendable { let kind: StreetKind; let a: Spot; let b: Spot }
+    /// Not drawn: it only feeds road safety.
+    let busy: [[Spot]]
+    private struct Piece: Sendable { let kind: StreetKind?; let a: Spot; let b: Spot }
     private struct Cell: Hashable, Sendable { let x: Int; let y: Int }
     private let grid: [Cell: [Piece]]
+    private let busyGrid: [Cell: [Piece]]
     private static let size = 0.002
 
     init(data: Data) throws {
         let raw = try JSONDecoder().decode([String: [String]].self, from: data)
-        self.init(lines: Dictionary(uniqueKeysWithValues: StreetKind.allCases.map { kind in
-            (kind, (raw[kind.rawValue] ?? []).map(Spot.decode).filter { $0.count > 1 })
-        }))
+        func decode(_ key: String) -> [[Spot]] { (raw[key] ?? []).map(Spot.decode).filter { $0.count > 1 } }
+        self.init(lines: Dictionary(uniqueKeysWithValues: StreetKind.allCases.map { ($0, decode($0.rawValue)) }), busy: decode("busy"))
     }
 
-    init(lines: [StreetKind: [[Spot]]]) {
+    init(lines: [StreetKind: [[Spot]]], busy: [[Spot]] = []) {
         self.lines = lines
+        self.busy = busy
+        grid = Self.index(lines.flatMap { kind, paths in paths.map { (kind, $0) } })
+        busyGrid = Self.index(busy.map { (nil, $0) })
+    }
+
+    private static func index(_ paths: [(StreetKind?, [Spot])]) -> [Cell: [Piece]] {
         var grid: [Cell: [Piece]] = [:]
-        for (kind, paths) in lines {
-            for path in paths {
-                for (a, b) in zip(path, path.dropFirst()) {
-                    let piece = Piece(kind: kind, a: a, b: b)
-                    for cell in Set(Spot.sample([a, b], every: 60).map(Self.cell)) { grid[cell, default: []].append(piece) }
-                }
+        for (kind, path) in paths {
+            for (a, b) in zip(path, path.dropFirst()) {
+                let piece = Piece(kind: kind, a: a, b: b)
+                for cell in Set(Spot.sample([a, b], every: 60).map(Self.cell)) { grid[cell, default: []].append(piece) }
             }
         }
-        self.grid = grid
+        return grid
     }
 
     private static func cell(_ spot: Spot) -> Cell { Cell(x: Int((spot.lon / size).rounded(.down)), y: Int((spot.lat / size).rounded(.down))) }
 
-    /// Match only lanes that run the same way as the route, so crossing a bike lane doesn’t count.
-    func quality(of path: [Spot]) -> RouteQuality? {
+    /// The route in stretches of about 40 m. Lanes and busy roads match only when they run the same way as the
+    /// route, so crossing one doesn't count. Empty for a path too short to sample.
+    func stretches(of path: [Spot]) -> [Stretch] {
         let points = Spot.sample(path, every: 40)
-        guard points.count > 1 else { return nil }
-        var counts: [StreetKind: Double] = [:]
-        for (a, b) in zip(points, points.dropFirst()) {
-            let middle = Spot(lat: (a.lat + b.lat) / 2, lon: (a.lon + b.lon) / 2)
-            counts[Self.surface(nearby(middle, bearing: a.bearing(to: b))), default: 0] += 1
+        return zip(points, points.dropFirst()).map { a, b in
+            let middle = Spot(lat: (a.lat + b.lat) / 2, lon: (a.lon + b.lon) / 2), bearing = a.bearing(to: b)
+            let kinds = Set(nearby(middle, bearing: bearing, in: grid).compactMap(\.kind))
+            let lane: Stretch.Lane = kinds.contains(.greenway) || kinds.contains(.protected) ? .separated : kinds.contains(.painted) ? .painted : .none
+            return Stretch(meters: a.meters(to: b), surface: Self.surface(kinds), lane: lane, busy: !nearby(middle, bearing: bearing, in: busyGrid).isEmpty)
         }
-        let total = Double(points.count - 1)
-        func share(_ kind: StreetKind) -> Double { (counts[kind] ?? 0) / total }
-        return RouteQuality(greenway: share(.greenway), protectedLane: share(.protected), painted: share(.painted),
-                            poor: share(.poor), unpaved: share(.avoid))
     }
+
+    /// Road quality and road safety in one pass over the stretches.
+    func profile(of path: [Spot]) -> (quality: RouteQuality, safety: RoadSafety)? { Self.profile(stretches(of: path)) }
+
+    static func profile(_ stretches: [Stretch]) -> (quality: RouteQuality, safety: RoadSafety)? {
+        guard !stretches.isEmpty else { return nil }
+        let total = Double(stretches.count)
+        func share(_ test: (Stretch) -> Bool) -> Double { Double(stretches.filter(test).count) / total }
+        let quality = RouteQuality(greenway: share { $0.surface == .greenway }, protectedLane: share { $0.surface == .protected },
+                                   painted: share { $0.surface == .painted }, poor: share { $0.surface == .poor },
+                                   unpaved: share { $0.surface == .avoid })
+        let safety = RoadSafety(separated: share { $0.lane == .separated }, quietLane: share { $0.lane == .painted && !$0.busy },
+                                busyLane: share { $0.lane == .painted && $0.busy }, busyNoLane: share { $0.lane == .none && $0.busy })
+        return (quality, safety)
+    }
+
+    func quality(of path: [Spot]) -> RouteQuality? { profile(of: path)?.quality }
 
     /// One kind per stretch. Unpaved first, then greenway (a separate path, so a poor rating nearby is the road's),
     /// then poor pavement, which applies to any lane painted or built on that road.
@@ -251,27 +353,18 @@ struct StreetMap: Sendable {
         [.avoid, .greenway, .poor, .protected, .painted].first(where: kinds.contains) ?? .shared
     }
 
-    private func nearby(_ spot: Spot, bearing: Double) -> Set<StreetKind> {
+    private func nearby(_ spot: Spot, bearing: Double, in grid: [Cell: [Piece]]) -> [Piece] {
         let home = Self.cell(spot)
-        var kinds: Set<StreetKind> = []
+        var found: [Piece] = []
         for x in home.x - 1...home.x + 1 {
             for y in home.y - 1...home.y + 1 {
-                for piece in grid[Cell(x: x, y: y)] ?? [] where !kinds.contains(piece.kind) {
+                for piece in grid[Cell(x: x, y: y)] ?? [] {
                     let turn = abs(piece.a.bearing(to: piece.b) - bearing).truncatingRemainder(dividingBy: 180)
-                    if min(turn, 180 - turn) < 30, Self.distance(spot, piece.a, piece.b) < 18 { kinds.insert(piece.kind) }
+                    if min(turn, 180 - turn) < 30, spot.meters(toSegment: piece.a, piece.b) < 18 { found.append(piece) }
                 }
             }
         }
-        return kinds
-    }
-
-    private static func distance(_ p: Spot, _ a: Spot, _ b: Spot) -> Double {
-        let kx = 111_320 * cos(p.lat * .pi / 180), ky = 110_540.0
-        let ax = (a.lon - p.lon) * kx, ay = (a.lat - p.lat) * ky
-        let dx = (b.lon - a.lon) * kx, dy = (b.lat - a.lat) * ky
-        let length = dx * dx + dy * dy
-        let t = length > 0 ? min(1, max(0, -(ax * dx + ay * dy) / length)) : 0
-        return hypot(ax + t * dx, ay + t * dy)
+        return found
     }
 }
 
@@ -286,11 +379,27 @@ struct Terrain: Sendable {
     private let columns, rows: Int
     private let cells: [UInt8]
 
-    /// Ground data shows the river under these spans. Deck height is the published clearance.
-    private static let bridges: [(middle: Spot, deck: Double)] = [
-        (Spot(lat: 40.7064, lon: -73.9971), 39), (Spot(lat: 40.7037, lon: -73.9881), 41),
-        (Spot(lat: 40.7148, lon: -73.9759), 41), (Spot(lat: 40.7557, lon: -73.9515), 40)
+    /// Deck height is the published clearance. Ground data shows the water under the East River and Newtown Creek
+    /// spans, and reach is half the total length: Brooklyn, Manhattan, Williamsburg, Queensboro, Pulaski, Kosciuszko.
+    /// The George Washington's deck runs level from bluff to bluff along `level`, its ends 1 km either side of
+    /// midspan. Only the stretch of route that stays on that line is on the deck: the Hudson River Greenway
+    /// passes under it at the water's edge. The line is the centre of the bridge's roadways in the bundled NYC data
+    /// (PlanStreets.json `busy`, NYC DOT truck routes): a least-squares fit through the twelve span pieces between
+    /// the Manhattan approach and the state line, which sit 7–10 m either side of it, bearing 284.7°. The NYC data
+    /// stops at the state line, so the New Jersey half is the same line continued. The bike path in the same data
+    /// runs 16 m north of it.
+    private static let bridges: [(middle: Spot, deck: Double, reach: Double, level: (Spot, Spot)?)] = [
+        (Spot(lat: 40.7064, lon: -73.9971), 39, 917, nil), (Spot(lat: 40.7037, lon: -73.9881), 41, 1045, nil),
+        (Spot(lat: 40.7148, lon: -73.9759), 41, 1114, nil), (Spot(lat: 40.7557, lon: -73.9515), 40, 1135, nil),
+        (Spot(lat: 40.7392, lon: -73.9525), 12, 430, nil), (Spot(lat: 40.7277, lon: -73.9291), 27, 918, nil),
+        (Spot(lat: 40.8517, lon: -73.9527), 65, 1000, (Spot(lat: 40.84940, lon: -73.94121), Spot(lat: 40.85395, lon: -73.96419)))
     ]
+    /// How far a route point may sit from a level deck's centre line and still be on it: half the deck, the walkway
+    /// and a sampling step's slack.
+    private static let deckWidth = 50.0
+    /// A route leaves a level deck only after this many sampled points in a row off its line, so one stray point
+    /// (a jog in the route's geometry) doesn't drop the rest of the crossing to the river.
+    private static let offDeckPoints = 2
 
     init?(data: Data) {
         guard let file = try? JSONDecoder().decode(File.self, from: data),
@@ -329,14 +438,45 @@ struct Terrain: Sendable {
         return weight > 0.3 ? total / weight : nil
     }
 
-    /// Total climb and descent in metres, or nil when the route leaves the covered area.
-    func climb(along path: [Spot]) -> (up: Double, down: Double)? {
-        guard path.count > 1, path.allSatisfy(contains) else { return nil }
+    /// Total climb and descent in metres, and the share of the route with known height. Off the grid or on
+    /// water away from a known bridge, height is unknown.
+    func climb(along path: [Spot]) -> (up: Double, down: Double, covered: Double)? {
+        guard path.count > 1 else { return nil }
         let points = Spot.sample(path, every: 60)
         var heights = points.map(elevation)
+        var known = heights.map { $0 != nil }
         for bridge in Self.bridges {
-            let near = points.indices.min { points[$0].meters(to: bridge.middle) < points[$1].meters(to: bridge.middle) }
-            if let near, points[near].meters(to: bridge.middle) < 200 { heights[near] = bridge.deck }
+            // Each pass within 200 m of midspan is one crossing, so a leg over the bridge and back has two.
+            var crossings: [Int] = []
+            var nearest: Int?
+            for index in points.indices {
+                if points[index].meters(to: bridge.middle) < 200 {
+                    if nearest.map({ points[index].meters(to: bridge.middle) < points[$0].meters(to: bridge.middle) }) ?? true { nearest = index }
+                } else if let found = nearest {
+                    crossings.append(found)
+                    nearest = nil
+                }
+            }
+            if let nearest { crossings.append(nearest) }
+            guard !crossings.isEmpty else { continue }
+            // Water under the deck is the bridge, so the route's height there is known.
+            for index in points.indices where points[index].meters(to: bridge.middle) < bridge.reach { known[index] = true }
+            for near in crossings {
+                heights[near] = bridge.deck
+                // On a level deck, the run of points around midspan that stays on the deck line, within reach, is raised.
+                guard let (a, b) = bridge.level else { continue }
+                for step in [-1, 1] {
+                    var index = near + step, last = near, off = 0
+                    while points.indices.contains(index), points[index].meters(to: bridge.middle) < bridge.reach {
+                        if points[index].meters(toSegment: a, b) < Self.deckWidth { last = index; off = 0 } else { off += 1 }
+                        if off >= Self.offDeckPoints { break }
+                        index += step
+                    }
+                    for index in stride(from: near, through: last, by: step) {
+                        heights[index] = max(heights[index] ?? bridge.deck, bridge.deck)
+                    }
+                }
+            }
         }
         var up = 0.0, down = 0.0
         var anchor: Double?
@@ -347,6 +487,6 @@ struct Terrain: Sendable {
             if height > last { up += height - last } else { down += last - height }
             anchor = height
         }
-        return (up, down)
+        return (up, down, Double(known.filter { $0 }.count) / Double(points.count))
     }
 }

@@ -173,4 +173,47 @@ extension SpeedDisplayTests {
         session.disconnect()
     }
 }
+/// A forecast that answers at once, 4 °C every hour. No network.
+private struct ColdForecast: ForecastSource {
+    func hours(at spot: Spot, around date: Date) async throws -> ([WeatherHour], WeatherCredit) {
+        let hours = (-6...6).map { WeatherHour(date: date.addingTimeInterval(Double($0) * 3600 - 60), celsius: 4) }
+        return (hours, WeatherCredit(name: "Test", page: URL(string: "https://example.com")!))
+    }
+}
+
+extension SpeedDisplayTests {
+    /// Release 20 M5: Core Location had no recent fix when the ride started, so the start lookup found nothing. The ride's
+    /// own first precise GPS fix, seconds later, looks the temperature up once, and the ride is tagged.
+    @MainActor
+    func testARideWithoutACachedFixTakesItsTemperatureFromItsOwnFirstGPSFix() async throws {
+        let key = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+        let probe = LocationProbe()
+        let gps = RideGPS { probe }
+        let session = BoardSession(defaults: defaults, gps: gps)
+        session.weather = StartWeather.Source(forecast: BestForecast([ColdForecast()]), fix: { nil })
+        session.prefs.useGPS = true
+        session.simulateConnection(board: .demo, id: UUID())
+        session.beginRide()
+        let ride = try XCTUnwrap(session.active)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(session.active?.celsius, "No cached fix: the start lookup finds nothing")
+        func fix(accuracy: Double) -> CLLocation {
+            CLLocation(coordinate: CLLocationCoordinate2D(latitude: 41.30, longitude: -72.92), altitude: 0,
+                       horizontalAccuracy: accuracy, verticalAccuracy: 4, course: 30, courseAccuracy: 2,
+                       speed: 4.4704, speedAccuracy: 0.2, timestamp: .now)
+        }
+        gps.locationManager(probe, didUpdateLocations: [fix(accuracy: 400)])
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(session.active?.celsius, "A coarse fix could be a cell tower")
+        gps.locationManager(probe, didUpdateLocations: [fix(accuracy: 8)])
+        let deadline = Date.now.addingTimeInterval(5)
+        while session.active?.celsius == nil, Date.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(session.active?.celsius, 4)
+        session.endRide()
+        XCTAssertEqual(session.prefs.rides.first { $0.id == ride.id }?.celsius, 4, "The saved ride is tagged")
+        session.disconnect()
+    }
+}
 #endif

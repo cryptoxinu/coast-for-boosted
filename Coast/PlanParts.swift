@@ -1,3 +1,4 @@
+import MapKit
 import SwiftUI
 
 extension Reach {
@@ -6,6 +7,35 @@ extension Reach {
         case .ok: .mint
         case .tight: .yellow
         case .short: Color(red: 1, green: 0.38, blue: 0.36)
+        }
+    }
+}
+
+/// One wording for each state, with a word for tight and short, so none rests on colour alone.
+extension Arrival {
+    /// On a card or a mode: "16%", "16% · tight" or "Below reserve".
+    var label: String {
+        switch reach {
+        case .ok: "\(middle)%"
+        case .tight: "\(middle)% · tight"
+        case .short: "Below reserve"
+        }
+    }
+
+    /// Under the hero's big number.
+    var caption: String {
+        switch reach {
+        case .ok: "on arrival, ±\(margin)"
+        case .tight: "on arrival, tight"
+        case .short: "below reserve"
+        }
+    }
+
+    var spoken: String {
+        switch reach {
+        case .ok: "arrive with \(middle) percent"
+        case .tight: "arrive with \(middle) percent, tight"
+        case .short: "below reserve"
         }
     }
 }
@@ -63,10 +93,11 @@ struct LineBadge: View {
 }
 
 struct LiveMark: View {
+    var label = "Live"
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         Image(systemName: "dot.radiowaves.up.forward").font(.caption2.weight(.bold)).foregroundStyle(.mint)
-            .symbolEffect(.variableColor.iterative, isActive: !reduceMotion).accessibilityLabel("Live")
+            .symbolEffect(.variableColor.iterative, isActive: !reduceMotion).accessibilityLabel(label)
     }
 }
 
@@ -120,18 +151,39 @@ struct StreetMixBar: View {
     }
 }
 
-/// Score badge: the number and its word, never color alone.
+/// Score badge: named, with the number and its word, never color alone. "Pavement 60 Fair" beside "Safety 61 Mixed".
 struct RoadBadge: View {
     let road: RoadScore
+    static func text(_ road: RoadScore) -> String { "Pavement \(road.value) \(road.grade.rawValue)" }
     var body: some View {
-        HStack(spacing: 4) {
-            Text("\(road.value)").monospacedDigit()
-            Text(road.grade.rawValue)
-        }
+        Text(Self.text(road)).monospacedDigit()
         .font(.caption.weight(.bold)).foregroundStyle(road.grade.color)
         .padding(.horizontal, 8).padding(.vertical, 3)
         .background(road.grade.color.opacity(0.14), in: Capsule())
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+extension SafetyScore.Grade {
+    var color: Color {
+        switch self {
+        case .calm: .mint
+        case .mixed: .yellow
+        case .busy: Reach.short.color
+        }
+    }
+}
+
+/// "Safety 22 Busy", next to the road quality badge. The number and its word, never color alone.
+/// One text, so it wraps rather than running past the card at the largest sizes.
+struct SafetyBadge: View {
+    let safety: SafetyScore
+    var body: some View {
+        Text("Safety \(safety.value) \(safety.grade.rawValue)").monospacedDigit()
+            .font(.caption.weight(.bold)).foregroundStyle(safety.grade.color)
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(safety.grade.color.opacity(0.14), in: Capsule())
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -203,6 +255,7 @@ struct WeatherBanner: View {
 }
 
 struct OptionCard: View {
+    enum Tag: String { case recommended = "Recommended", fastest = "Fastest" }
     let option: TripOption
     let selected: Bool
     let updated: Date
@@ -211,31 +264,65 @@ struct OptionCard: View {
     var smoothest = false
     /// Another way there exists, so rough pavement can point to it.
     var transit = false
+    var tag: Tag?
+    /// Why it lost, or what it saves. One line.
+    var note: String?
+    /// While the planned ride records. The whole-trip minutes and battery no longer apply, so the card shows
+    /// `progress`, the riding arrival from `PlanModel.arrival`, or no battery at all.
+    var riding = false
+    var progress: Arrival?
+    /// The planner's clock, for the live badge's age.
+    var clock: @Sendable () -> Date = { .now }
     @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var arrival: Arrival? { riding ? progress : option.battery?.oneWay }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            // First, so VoiceOver reads the tag and service status before the legs.
+            if tag != nil || option.impact != nil { badges }
             HStack(alignment: .center, spacing: 10) {
-                // Offered the whole free width first, so the strip wraps only when it really doesn't fit.
+                // The icons get the free width first, so a short trip never wraps at default sizes.
                 strip.layoutPriority(1)
                 Spacer(minLength: 4)
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text("\(Int(option.minutes.rounded()))").font(.system(.title2, design: .rounded).bold()).monospacedDigit()
-                        .contentTransition(.numericText(value: option.minutes))
-                    Text("min").font(.footnote.weight(.semibold)).foregroundStyle(Color.quiet)
-                }.fixedSize()
-            }
-            HStack(spacing: 6) {
-                if option.isLive { LiveMark() }
-                Text(summary).font(.subheadline).foregroundStyle(Color.quiet).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                if let battery = option.battery {
-                    Text(battery.oneWay.reach == .short ? "Low battery" : "\(battery.oneWay.middle)%")
-                        .font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(battery.oneWay.reach.color)
-                        .contentTransition(.numericText(value: Double(battery.oneWay.middle)))
+                if !riding, option.timeKnown {
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        Text("\(Int(option.minutes.rounded()))").font(.system(.title2, design: .rounded).bold()).monospacedDigit()
+                            .contentTransition(.numericText(value: option.minutes))
+                        Text("min").font(.footnote.weight(.semibold)).foregroundStyle(Color.quiet)
+                    }.fixedSize()
                 }
             }
+            // At accessibility sizes the arrival takes its own line, so neither it nor the summary breaks mid-word.
+            let stacked = typeSize.isAccessibilitySize
+            (stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 6))) {
+                HStack(spacing: 6) {
+                    // Checked against the clock, so the badge goes when its reading is too old, refreshed or not.
+                    TimelineView(.periodic(from: .now, by: 15)) { _ in
+                        if let mark = Self.liveMark(option, at: clock()) { LiveMark(label: mark) }
+                    }
+                    Text(summary).font(.subheadline).foregroundStyle(Color.quiet).fixedSize(horizontal: false, vertical: true)
+                }
+                if !stacked { Spacer(minLength: 0) }
+                if let arrive = PlanMaps.arrival(option, from: updated) {
+                    Text(arrive).font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(Color.quiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let arrival {
+                    Text(arrival.label)
+                        .font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(arrival.reach.color)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .contentTransition(.numericText(value: Double(arrival.middle))).accessibilityLabel(arrival.spoken)
+                }
+            }
+            if let routeNote = option.routeNote {
+                Label(routeNote, systemImage: "arrow.triangle.branch").font(.footnote).foregroundStyle(Color.quiet)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let road = option.road, let quality = option.quality { roadRow(road, quality) }
+            if let note {
+                Text(note).font(.footnote.weight(.medium)).foregroundStyle(Color.quiet).lineLimit(2)
+            }
             if let shortcut { Label(shortcut, systemImage: "bolt.fill").font(.subheadline.weight(.semibold)).foregroundStyle(Color.ember) }
             if selected, option.kind == .transit { steps.transition(.opacity) }
             if selected, let alert = option.alert {
@@ -252,22 +339,48 @@ struct OptionCard: View {
         .accessibilityElement(children: .combine)
     }
 
+    // MARK: Tags and service
+
+    /// Wraps rather than running past the card when the tag and a long status don't fit on one line. The tag stops
+    /// growing at the first accessibility size, so "Recommended" never breaks mid-word on a phone.
+    private var badges: some View {
+        WrappingRow(spacing: 6) {
+            if let tag {
+                Text(tag.rawValue).font(.caption.weight(.bold)).foregroundStyle(tag == .recommended ? .black : .white)
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(tag == .recommended ? Color.ember : Color.white.opacity(0.14), in: Capsule())
+            }
+            if let impact = option.impact {
+                Label(impact.label, systemImage: "exclamationmark.triangle.fill").font(.caption.weight(.bold)).foregroundStyle(.black)
+                    .padding(.horizontal, 8).padding(.vertical, 3).background(Color.yellow, in: Capsule())
+            }
+        }
+    }
+
     // MARK: Road quality
 
     @ViewBuilder private func roadRow(_ road: RoadScore, _ quality: RouteQuality) -> some View {
-        // At accessibility sizes the bar, badge and Smoothest don't fit on one line, so they stack and may wrap.
+        // The named badges don't fit beside the bar, so the bar takes its own line and the badges wrap under it.
         let stacked = typeSize.isAccessibilitySize
         VStack(alignment: .leading, spacing: 8) {
-            (stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(spacing: 10))) {
+            VStack(alignment: .leading, spacing: 6) {
                 StreetMixBar(quality: quality, coverage: road.coverage)
-                RoadBadge(road: road)
-                if smoothest {
-                    Label("Smoothest", systemImage: "sparkles").font(.caption.weight(.semibold)).foregroundStyle(.mint)
-                        .fixedSize(horizontal: !stacked, vertical: true)
+                (stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(WrappingRow(spacing: 6))) {
+                    RoadBadge(road: road)
+                    if let safety = option.safety { SafetyBadge(safety: safety) }
+                    if smoothest {
+                        Label("Smoothest", systemImage: "sparkles").font(.caption.weight(.semibold)).foregroundStyle(.mint)
+                            .fixedSize(horizontal: !stacked, vertical: true)
+                    }
                 }
             }
             if selected {
                 StreetMixLegend(quality: quality, coverage: road.coverage)
+                if let note = option.safety?.note {
+                    Text(note).font(.footnote.weight(.semibold)).foregroundStyle(option.safety?.grade == .busy ? Reach.short.color : Color.quiet)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let advice = road.advice(transit: transit && option.kind == .skate, distance: distance) {
                     Label(advice, systemImage: "exclamationmark.triangle.fill").font(.footnote.weight(.semibold))
                         .foregroundStyle(road.grade == .rough ? Reach.short.color : .yellow).fixedSize(horizontal: false, vertical: true)
@@ -275,7 +388,7 @@ struct OptionCard: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(road.spoken(quality) + (smoothest ? " Smoothest." : "")
+        .accessibilityLabel(road.spoken(quality) + (option.safety.map { " " + $0.spoken } ?? "") + (smoothest ? " Smoothest." : "")
                             + (selected ? road.advice(transit: transit && option.kind == .skate, distance: distance).map { " " + $0 } ?? "" : ""))
         .accessibilityIdentifier("roadQuality")
     }
@@ -292,47 +405,66 @@ struct OptionCard: View {
         }
     }
 
+    /// Wraps onto another row when a long trip doesn't fit, so the card never runs off the screen.
     private var strip: some View {
-        // Wraps onto a second line when a trip has many legs, so nothing runs off the card.
-        RowFlow(spacing: 5) {
-            if option.kind == .apple { Image(systemName: "bus.fill").frame(height: 26); Text("Transit").font(.headline) }
+        WrappingRow(spacing: 5) {
+            if option.kind == .apple { Image(systemName: "bus.fill").frame(height: 26); Text(PlanMaps.name(option)).font(.headline) }
             ForEach(Array(pieces.enumerated()), id: \.offset) { index, piece in
-                if index > 0 { Image(systemName: "chevron.compact.right").font(.caption).foregroundStyle(Color.quiet.opacity(0.6)).accessibilityHidden(true) }
-                switch piece {
-                case .ride(let ride): LineBadge(ride: ride)
-                case .move(let move):
-                    HStack(alignment: .lastTextBaseline, spacing: 1) {
-                        Image(systemName: move.walking ? "figure.walk" : "skateboard.fill").font(.body.weight(.semibold))
-                            .foregroundStyle(move.walking ? .white : Color.ember)
-                        if option.kind != .skate {
-                            Text("\(Int(move.minutes.rounded()))").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(Color.quiet)
-                        }
-                    }.frame(minHeight: 26).accessibilityElement().accessibilityLabel("\(move.walking ? "Walk" : "Skate") \(Int(move.minutes.rounded())) minutes")
+                // The chevron travels with the piece after it, so no row starts with one.
+                HStack(spacing: 5) {
+                    if index > 0 { Image(systemName: "chevron.compact.right").font(.caption).foregroundStyle(Color.quiet.opacity(0.6)).accessibilityHidden(true) }
+                    switch piece {
+                    case .ride(let ride): LineBadge(ride: ride)
+                    case .move(let move):
+                        HStack(alignment: .lastTextBaseline, spacing: 1) {
+                            Image(systemName: move.walking ? "figure.walk" : "skateboard.fill").font(.body.weight(.semibold))
+                                .foregroundStyle(move.walking ? .white : Color.ember)
+                            if option.kind == .transit {
+                                Text("\(Int(move.minutes.rounded()))").font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(Color.quiet)
+                            }
+                        }.frame(minHeight: 26).accessibilityElement().accessibilityLabel("\(move.walking ? "Walk" : "Skate") \(Int(move.minutes.rounded())) minutes")
+                    }
                 }
             }
             if option.kind == .skate { Text("Skate").font(.headline) }
+            if option.kind == .walk { Text("Walk").font(.headline) }
         }.dynamicTypeSize(...DynamicTypeSize.xxLarge)
     }
 
     private var summary: String {
         switch option.kind {
-        case .apple: return "Steps in Apple Maps"
+        case .apple: return PlanMaps.summary
+        case .walk: return distance(option.walkMiles)
         case .skate:
             var parts = [distance(option.skateMiles)]
             // The road quality row shows the full mix.
             if option.road == nil, let lanes = option.quality.map({ $0.lanes * option.coverage }), lanes >= 0.1 { parts.append("\(Int((lanes * 100).rounded()))% bike lanes") }
             return parts.joined(separator: " · ")
         case .transit:
-            guard !option.running, option.rides.isEmpty == false else { return firstRide }
+            guard !option.running, option.rides.isEmpty == false else { return Self.firstRide(option, selected: selected, updated: updated) }
             return "Not running now"
         }
     }
 
-    private var firstRide: String {
+    /// The card's live badge, by its spoken name: "Live" when every ride's times are, "Live departure" when only the
+    /// first ride's boarding is. Nil when nothing is, or its reading is older than a live feed may be (delta audit R1).
+    nonisolated static func liveMark(_ option: TripOption, at now: Date) -> String? {
+        func fresh(_ ride: TransitRide) -> Bool { ride.fetched.map { abs(now.timeIntervalSince($0)) < LiveTransit.staleAfter } ?? false }
+        guard option.isLive, let first = option.rides.first, fresh(first) else { return nil }
+        return option.liveArrival && option.rides.allSatisfy(fresh) ? "Live" : "Live departure"
+    }
+
+    /// The transit card's first line: when to leave, or when and where the first ride leaves.
+    nonisolated static func firstRide(_ option: TripOption, selected: Bool, updated: Date) -> String {
+        func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
         guard let first = option.rides.first else { return "" }
+        // Selected, the departure line above the cards says when to leave.
+        if selected, option.isLive { return "\(first.line) from \(first.from.name)" }
         if let leave = option.leaveBy(from: updated) { return "Leave by \(time(leave)) for the \(first.line) at \(first.from.name)" }
         if let departs = first.departs { return "\(first.line) leaves \(first.from.name) at \(time(departs))" }
-        return "\(first.line) from \(first.from.name), about every \(TripTiming.every(first)) min"
+        if let departs = first.timetableDeparts { return "\(first.line) leaves \(first.from.name) at \(time(departs)), timetable" }
+        // No frequency is made up from one wait (delta audit R1).
+        return "\(first.line) from \(first.from.name)"
     }
     private func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
 
@@ -385,11 +517,136 @@ struct OptionCard: View {
         switch step {
         case .ride(let ride):
             let start = ride.departs.map { "Leaves \(time($0))" } ?? "About \(max(1, Int(ride.wait.rounded()))) min wait"
-            return "\(start). \(ride.stops) stop\(ride.stops == 1 ? "" : "s"), \(Int(ride.minutes.rounded())) min, off at \(ride.to.name)"
+            return "\(start). " + [ride.stopCount, "\(Int(ride.minutes.rounded())) min", "off at \(ride.to.name)"].compactMap { $0 }
+                .joined(separator: ", ")
         case .move(let move):
             let total = max(1, Int((move.minutes + move.station).rounded()))
-            return move.inStation ? "\(total) min" : "\(distance(move.miles)), \(total) min" + (move.station > 0 ? " with stairs" : "")
+            if move.inStation { return "\(total) min" }
+            // A straight-line guess says so: its time is an estimate and the trip has no turns for it (delta audit R1).
+            return "\(distance(move.miles)), \(total) min" + (move.station > 0 ? " with stairs" : "") + (move.straightGuess ? ", estimated, no turns" : "")
         }
+    }
+}
+
+/// Apple's transit card and a ruled-out skate leave Coast for Apple Maps, with no chooser (S20). Every other way
+/// starts a Coast trip, whose chooser hands a leg to Maps.
+enum PlanMaps {
+    static let button = "Open Maps"
+
+    /// Apple's transit option has no steps to follow, and a ruled-out skate shouldn't start a ride.
+    static func opens(_ option: TripOption, blocked: Bool) -> Bool {
+        option.kind == .apple || blocked && option.kind == .skate
+    }
+
+    /// The directions Maps opens with: cycling for a ruled-out skate, transit for Apple's card.
+    static func mode(_ option: TripOption) -> String { option.kind == .skate ? "cycling" : "transit" }
+
+    /// "Open Apple Maps, transit 32 min": where the tap goes, and which card it belongs to.
+    static func label(_ option: TripOption) -> String {
+        let name = "Open Apple Maps, \(mode(option))"
+        return option.timeKnown ? "\(name) \(Int(option.minutes.rounded())) min" : name
+    }
+
+    /// What the tap does, under the hero's buttons and as the VoiceOver hint.
+    static func footnote(_ option: TripOption) -> String { "Opens Apple Maps with \(mode(option)) directions." }
+    static func hint(_ option: TripOption) -> String { footnote(option) }
+    /// Apple's card in place of a route summary.
+    static let summary = "Opens in Apple Maps"
+    static let failure = TripMaps.openFailure + " Check that Maps is installed."
+
+    /// Apple's card by name: "Transit", or "Transit in Apple Maps" when MapKit gave no time to show beside it.
+    static func name(_ option: TripOption) -> String { option.timeKnown ? "Transit" : "Transit in Apple Maps" }
+
+    /// "Arrive 2:04 PM" on Apple's card, when MapKit gave its time: from when it was asked, so it doesn't slide as the
+    /// plan's clock `now` moves. Once the plan is due to ask again, it claims no arrival (delta audit R1).
+    static func arrival(_ option: TripOption, from now: Date) -> String? {
+        guard option.kind == .apple, option.timeKnown, let asked = option.fixedAt, now.timeIntervalSince(asked) < PlanModel.planLife
+        else { return nil }
+        return "Arrive \(asked.addingTimeInterval(option.minutes * 60).formatted(date: .omitted, time: .shortened))"
+    }
+
+    /// Door to door, from where the rider is or the typed start.
+    static func request(_ option: TripOption, from origin: PlanPlace, to destination: PlanPlace) -> PlanMapsRequest {
+        PlanMapsRequest(from: origin.isHere ? nil : origin, to: destination, mode: option.kind == .skate ? .cycling : .transit)
+    }
+
+    /// The transit part of a Coast way, from its first station to its last.
+    static func transitPart(_ option: TripOption) -> PlanMapsRequest? {
+        guard let first = option.rides.first, let last = option.rides.last else { return nil }
+        return PlanMapsRequest(from: PlanPlace(name: first.from.name, spot: first.from.spot),
+                               to: PlanPlace(name: last.to.name, spot: last.to.spot), mode: .transit)
+    }
+
+    /// `-plan-maps-fails` stands in a Maps that refuses, so UI tests see the failure without leaving Coast.
+    @MainActor static var forLaunch: any PlanMapsOpening {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-plan-maps-fails") { return RefusingPlanMaps() }
+        #endif
+        return SystemPlanMaps()
+    }
+}
+
+struct PlanMapsRequest: Equatable {
+    enum Mode: Equatable { case transit, cycling }
+    /// Nil is where the rider is.
+    let from: PlanPlace?
+    let to: PlanPlace
+    let mode: Mode
+}
+
+/// Opens Apple Maps. The real one asks MapKit; tests use a fake, as trips do with `MapsOpening`.
+@MainActor
+protocol PlanMapsOpening {
+    /// False when Maps didn't open: deleted, restricted or refused.
+    func open(_ request: PlanMapsRequest) -> Bool
+}
+
+@MainActor
+struct SystemPlanMaps: PlanMapsOpening {
+    func open(_ request: PlanMapsRequest) -> Bool {
+        let start = request.from.map { TripMaps.item($0.name, $0.spot) } ?? MKMapItem.forCurrentLocation()
+        let mode = request.mode == .cycling ? MKLaunchOptionsDirectionsModeCycling : MKLaunchOptionsDirectionsModeTransit
+        return MKMapItem.openMaps(with: [start, TripMaps.item(request.to.name, request.to.spot)],
+                                  launchOptions: [MKLaunchOptionsDirectionsModeKey: mode])
+    }
+}
+
+#if DEBUG
+private struct RefusingPlanMaps: PlanMapsOpening {
+    func open(_ request: PlanMapsRequest) -> Bool { false }
+}
+#endif
+
+/// The Plan's handoffs to Apple Maps. A Maps that doesn't open is said on the card that asked, with a haptic and a
+/// VoiceOver announcement, until another way is chosen. Nothing starts in Coast either way.
+@MainActor @Observable
+final class PlanHandoff {
+    @ObservationIgnored private let opener: any PlanMapsOpening
+    /// The option whose handoff failed.
+    private(set) var problem: String?
+    /// Counts failures, for the error haptic.
+    private(set) var failures = 0
+
+    init(opener: any PlanMapsOpening) { self.opener = opener }
+
+    func open(_ option: TripOption, from origin: PlanPlace, to destination: PlanPlace) {
+        report(opener.open(PlanMaps.request(option, from: origin, to: destination)), for: option)
+    }
+
+    func openTransit(_ option: TripOption) {
+        guard let request = PlanMaps.transitPart(option) else { return }
+        report(opener.open(request), for: option)
+    }
+
+    func selected(_ id: String?) {
+        if problem != id { problem = nil }
+    }
+
+    private func report(_ opened: Bool, for option: TripOption) {
+        guard !opened else { problem = nil; return }
+        problem = option.id
+        failures += 1
+        AccessibilityNotification.Announcement(PlanMaps.failure).post()
     }
 }
 
@@ -413,47 +670,51 @@ struct PlanSkeleton: View {
     }
 }
 
-/// Lays its views out left to right, starting a new row when the next one doesn't fit. Views in a row share
-/// a vertical center.
-struct RowFlow: Layout {
-    var spacing: CGFloat = 5
+/// Views left to right, each row centered vertically, starting a new row when the next view doesn't fit.
+struct WrappingRow: Layout {
+    var spacing: CGFloat
+
+    private func rows(_ sizes: [CGSize], width: CGFloat) -> [[Int]] {
+        var rows: [[Int]] = [[]], used: CGFloat = 0
+        for (index, size) in sizes.enumerated() {
+            if !rows[rows.count - 1].isEmpty, used + spacing + size.width > width {
+                rows.append([])
+                used = 0
+            }
+            used += (rows[rows.count - 1].isEmpty ? 0 : spacing) + size.width
+            rows[rows.count - 1].append(index)
+        }
+        return rows
+    }
+
+    /// An item wider than the row gets the row's width, so it wraps its own text instead of widening the card.
+    private func measure(_ subviews: Subviews, width: CGFloat?) -> (sizes: [CGSize], rows: [[Int]]) {
+        let sizes = subviews.map { item in
+            let ideal = item.sizeThatFits(.unspecified)
+            guard let width, ideal.width > width else { return ideal }
+            return item.sizeThatFits(ProposedViewSize(width: width, height: nil))
+        }
+        return (sizes, rows(sizes, width: width ?? .infinity))
+    }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let rows = rows(subviews, width: proposal.width ?? .infinity)
-        let width = rows.map { $0.width }.max() ?? 0
-        let height = rows.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, rows.count - 1))
-        return CGSize(width: width, height: height)
+        let (sizes, rows) = measure(subviews, width: proposal.width)
+        let widths = rows.map { row in row.reduce(0) { $0 + sizes[$1].width } + spacing * CGFloat(max(0, row.count - 1)) }
+        let heights = rows.map { row in row.map { sizes[$0].height }.max() ?? 0 }
+        return CGSize(width: widths.max() ?? 0, height: heights.reduce(0, +) + spacing * CGFloat(max(0, rows.count - 1)))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let (sizes, rows) = measure(subviews, width: bounds.width)
         var y = bounds.minY
-        for row in rows(subviews, width: bounds.width) {
+        for row in rows {
+            let height = row.map { sizes[$0].height }.max() ?? 0
             var x = bounds.minX
-            for index in row.indices {
-                let size = subviews[index].sizeThatFits(.unspecified)
-                subviews[index].place(at: CGPoint(x: x, y: y + row.height / 2), anchor: .leading, proposal: .unspecified)
-                x += size.width + spacing
+            for index in row {
+                subviews[index].place(at: CGPoint(x: x, y: y + height / 2), anchor: .leading, proposal: ProposedViewSize(sizes[index]))
+                x += sizes[index].width + spacing
             }
-            y += row.height + spacing
+            y += height + spacing
         }
-    }
-
-    private struct Row { var indices: [Int] = []; var width: CGFloat = 0; var height: CGFloat = 0 }
-
-    private func rows(_ subviews: Subviews, width: CGFloat) -> [Row] {
-        var rows = [Row()]
-        for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
-            let needed = rows[rows.count - 1].indices.isEmpty ? size.width : rows[rows.count - 1].width + spacing + size.width
-            if needed > width, !rows[rows.count - 1].indices.isEmpty {
-                rows.append(Row())
-            }
-            var row = rows[rows.count - 1]
-            row.width = row.indices.isEmpty ? size.width : row.width + spacing + size.width
-            row.height = max(row.height, size.height)
-            row.indices.append(index)
-            rows[rows.count - 1] = row
-        }
-        return rows
     }
 }

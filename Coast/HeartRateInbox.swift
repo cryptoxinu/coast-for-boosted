@@ -8,7 +8,7 @@ import OSLog
 /// Heart rate is health data. Readings and waiting payloads are files in the route folder,
 /// excluded from backup; the ride itself keeps only a `HeartRateSummary`.
 struct HeartRateInbox {
-    /// Where early test builds kept waiting payloads. Removed by `BoardSession.migrateHeartRate()`.
+    /// Where early lane builds kept waiting payloads. Removed by `BoardSession.migrateHeartRate()`.
     static let legacyKey = "coast.heartRateInbox"
     static let maximumAge: TimeInterval = 2 * 86400
     static let capacity = 4
@@ -123,7 +123,7 @@ extension BoardSession {
         if inbox.receive(payload, rides: &rides, at: .now), !demo { prefs.rides = rides }
     }
 
-    /// Moves heart rate that early test builds kept in defaults into files: readings saved inside
+    /// Moves heart rate that early lane builds kept in defaults into files: readings saved inside
     /// rides, and payloads still waiting for their ride. Runs at launch; does nothing once done.
     func migrateHeartRate(store: RouteStore = .shared, defaults: UserDefaults = .standard) {
         guard !demo else { return }

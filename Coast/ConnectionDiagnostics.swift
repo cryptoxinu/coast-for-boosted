@@ -41,10 +41,6 @@ struct BoardScan {
     let start: Date
     var deadline: Date { start.addingTimeInterval(Double(Self.duration)) }
 
-    func secondsLeft(at time: Date) -> Int {
-        Int(min(Double(Self.duration), max(0, deadline.timeIntervalSince(time))).rounded(.up))
-    }
-
     func acceptsResults(at time: Date) -> Bool { time >= start && time < deadline }
 }
 

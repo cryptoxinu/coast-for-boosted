@@ -41,12 +41,24 @@ final class RideActivity {
     private var showing = false
     private var swept = false
     private var gate = RideUpdateGate()
+    /// A followed trip's activity is showing instead, with its own recording mark.
+    private(set) var yielding = false
 
     init(host: any RideActivityHost = SystemRideActivityHost()) { self.host = host }
 
+    /// Steps aside for the trip activity, so one presentation shows. Back on the next sync after the trip.
+    func yield(_ on: Bool) {
+        yielding = on
+        guard on, ride != nil else { return }
+        if showing { host.end(nil, dismissAt: nil) }
+        ride = nil
+        latest = nil
+        showing = false
+    }
+
     /// Safe to call on every reading. Starts, updates or ends to match the session.
     func sync(_ session: BoardSession, at now: Date = .now, foreground: Bool) {
-        guard !session.demo else { return }
+        guard !session.demo, !yielding else { return }
         if let active = session.active {
             // ActivityKit refuses to start from the background. Try again when Coast is open.
             if ride != active.id, foreground { start(active, session, at: now) }

@@ -99,6 +99,8 @@ struct BeamsTransaction {
 enum BeamsBlocker: Equatable {
     case unread(Field), stale(Field), unknownValue(Field), unsupportedValue(Field)
     case firmware(String), modes, charging, moving, notStopped
+    /// The reported mode is at or above the reported mode count.
+    case modeOutside(mode: Int, count: Int)
 
     var notice: String {
         switch self {
@@ -111,6 +113,7 @@ enum BeamsBlocker: Equatable {
         case .unsupportedValue(let field): "\(field.label) can’t be set to that."
         case .firmware(let version): ControlLock.firmware(version).text
         case .modes: "Too few modes found. Controls are off."
+        case .modeOutside(_, let count): ControlLock.modeOutside(count).text + "."
         case .charging: "Charging."
         case .moving: "Board moving."
         case .notStopped: "Checking the board is stopped. Try again."
@@ -125,6 +128,7 @@ enum BeamsBlocker: Equatable {
         case .unsupportedValue: "target outside the allowed values"
         case .firmware(let version): "firmware \(version)"
         case .modes: "mode count below 3"
+        case .modeOutside(let mode, let count): "mode \(mode) outside \(count) reported modes"
         case .charging: "charging"
         case .moving: "moving"
         case .notStopped: "not stopped long enough"
@@ -145,6 +149,7 @@ extension Snapshot {
         if let target, !permits(field, [target]) { return .unsupportedValue(field) }
         guard let count = byte(.modeCount), fresh(.modeCount, at: time, seconds: 35) else { return .stale(.modeCount) }
         guard count >= 3 else { return .modes }
+        if let mode = byte(.mode), modeOutsideCount != nil { return .modeOutside(mode: mode, count: count) }
         guard let mode = byte(.mode), mode < count, fresh(.mode, at: time, seconds: 35) else { return .stale(.mode) }
         if isCharging == true { return .charging }
         guard byte(.charging) == 0, fresh(.charging, at: time, seconds: 25) else { return .stale(.charging) }

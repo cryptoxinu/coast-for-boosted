@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.6.5"
-    CURRENT_PROJECT_VERSION: 18
+    MARKETING_VERSION: "0.6.7"
+    CURRENT_PROJECT_VERSION: 20
     GENERATE_INFOPLIST_FILE: YES
 targets:
   Coast:
@@ -41,10 +41,11 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSBluetoothAlwaysUsageDescription: Detect nearby Boosted remote signals and connect to your board to show battery, speed and mileage, log rides, select a reported ride mode and control Boosted Beams.
-        NSHealthShareUsageDescription: Coast opens its Apple Watch ride workout when you start a ride on iPhone. Coast doesn’t read Health data on iPhone.
-        NSHealthUpdateUsageDescription: Coast opens its Apple Watch ride workout when you start a ride on iPhone. Coast doesn’t save Health data on iPhone.
-        NSLocationWhenInUseUsageDescription: Coast uses your location to plan trips from where you are, follow a trip step by step, check for rain when a ride starts, and during recorded rides to show speed on iPhone and Apple Watch, measure distance and map your route. Routes stay on this iPhone.
-        UIBackgroundModes: [bluetooth-central, location]
+        NSHealthShareUsageDescription: Coast can open its Apple Watch workout when a ride starts on iPhone and when you follow a trip on foot or by board, so your Watch keeps showing directions with your wrist down. Each is a Watch setting you can turn off. Coast doesn’t read Health data on iPhone.
+        NSHealthUpdateUsageDescription: Coast can open its Apple Watch workout when a ride starts on iPhone and when you follow a trip on foot or by board, so your Watch keeps showing directions with your wrist down. Each is a Watch setting you can turn off. Coast doesn’t save Health data on iPhone.
+        NSLocationWhenInUseUsageDescription: Coast uses your location to plan trips from where you are, give turn-by-turn directions on the route you accepted on iPhone and Apple Watch, also with the screen locked, check for rain when a ride starts, and during recorded rides to show speed, measure distance and map your route. Routes stay on this iPhone.
+        UIBackgroundModes: [audio, bluetooth-central, location]
+        LSApplicationQueriesSchemes: [comgooglemaps]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UILaunchScreen: {}
         NSSupportsLiveActivities: true
@@ -54,6 +55,7 @@ targets:
             CFBundleURLSchemes: [coast]
         ITSAppUsesNonExemptEncryption: false
         CoastTransitRelay: ""
+        CoastTimetableURL: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
   CoastWatch:
@@ -68,6 +70,8 @@ targets:
       - Coast/WatchLaunch.swift
       - Coast/HeartRate.swift
       - Coast/WatchLayout.swift
+      - Coast/WatchNav.swift
+      - Coast/WatchTripDesk.swift
     entitlements:
       path: Watch/CoastWatch.entitlements
       properties:
@@ -87,8 +91,8 @@ targets:
         WKCompanionAppBundleIdentifier: org.example.coast
         WKRunsIndependentlyOfCompanionApp: false
         WKBackgroundModes: [workout-processing]
-        NSHealthShareUsageDescription: Coast shows your heart rate and active energy during a ride, and adds the ride's heart rate to its map on your iPhone.
-        NSHealthUpdateUsageDescription: Coast saves your rides as skateboarding workouts. A workout keeps Coast open with your wrist down.
+        NSHealthShareUsageDescription: Coast shows your heart rate and active energy during a ride or a trip, and adds a recorded ride’s heart rate to its map on your iPhone.
+        NSHealthUpdateUsageDescription: Coast saves your rides as skateboarding workouts, and trips you follow as walking or skating workouts. A workout keeps Coast on screen with your wrist down.
     settings:
       base:
         SDKROOT: watchos
@@ -127,7 +131,7 @@ targets:
   CoastWidgets:
     type: app-extension
     platform: iOS
-    sources: [Widgets, Coast/WidgetSnapshot.swift, Coast/RideAttributes.swift]
+    sources: [Widgets, Coast/WidgetSnapshot.swift, Coast/RideAttributes.swift, Coast/TripAttributes.swift]
     dependencies:
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework

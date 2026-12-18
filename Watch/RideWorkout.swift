@@ -39,13 +39,21 @@ final class RideWorkout: NSObject {
     var savesToHealth = true
     /// Called once each time a running workout ends.
     @ObservationIgnored var onEnd: ((Ending) -> Void)?
-    /// Called once when a workout ends with enough heart rate readings to keep.
+    /// Called once when a saved workout ends with enough heart rate readings to keep. A discarded one shares nothing.
     @ObservationIgnored var onHeartRate: ((HeartRateTrace) -> Void)?
+    /// Called once when the launch check for a workout to recover finishes: true when one runs again.
+    @ObservationIgnored var onRecovered: ((Bool) -> Void)?
+    /// Called each time a workout begins collecting.
+    @ObservationIgnored var onRunning: (() -> Void)?
+    /// Called when a start ends without a workout: Health refused, or the session failed.
+    @ObservationIgnored var onStartFailed: (() -> Void)?
 
     @ObservationIgnored private let store = HKHealthStore()
     @ObservationIgnored private var session: HKWorkoutSession?
     @ObservationIgnored private var builder: HKLiveWorkoutBuilder?
     @ObservationIgnored private var riderEnding = false
+    /// This workout ends without saving to Health: nothing claimed it.
+    @ObservationIgnored private var discarding = false
     @ObservationIgnored private var recoveryChecked = false
     /// The readings the workout already delivers for the live display, kept in 5 s slots.
     /// No extra sensor or query runs for this.
@@ -67,7 +75,7 @@ final class RideWorkout: NSObject {
         return store.authorizationStatus(for: HKObjectType.workoutType()) == .sharingAuthorized
     }
 
-    func start(_ configuration: HKWorkoutConfiguration = .skateRide) async {
+    func start(_ configuration: HKWorkoutConfiguration = .coastRide) async {
         guard phase == .idle else { return }
         phase = .starting
         problem = nil
@@ -76,6 +84,7 @@ final class RideWorkout: NSObject {
             healthDenied = true
             problem = "Allow Health in Settings to keep Coast open"
             phase = .idle
+            onStartFailed?()
             return
         }
         healthDenied = false
@@ -92,17 +101,21 @@ final class RideWorkout: NSObject {
             startDate = date
             recorder = HeartRateRecorder(start: date)
             phase = .running
+            onRunning?()
         } catch {
             logger.error("Workout start failed, code \((error as NSError).code).")
             session?.end()
             detach()
             problem = "Couldn’t start the workout"
             phase = .idle
+            onStartFailed?()
         }
     }
 
-    func end() {
+    /// `discard`: end without saving to Health, as for a start nothing claimed.
+    func end(discard: Bool = false) {
         guard phase == .running, let session else { return }
+        discarding = discard
         riderEnding = true
         phase = .ending
         // The session moves to stopped, then the builder finishes and the session ends.
@@ -120,6 +133,7 @@ final class RideWorkout: NSObject {
                 guard let self else { return }
                 guard let session else {
                     if let error { self.logger.notice("No workout to recover, code \((error as NSError).code).") }
+                    if self.phase == .idle { self.onRecovered?(false) }
                     return
                 }
                 guard self.phase == .idle else { return }
@@ -135,8 +149,10 @@ final class RideWorkout: NSObject {
                     Task { await self.finish(at: session.endDate ?? .now) }
                 case .ended:
                     self.detach()
+                    self.onRecovered?(false)
                 default:
                     self.phase = .running
+                    self.onRecovered?(true)
                 }
             }
         }
@@ -158,14 +174,15 @@ final class RideWorkout: NSObject {
         heartRate = nil
         energy = nil
         riderEnding = false
+        discarding = false
         recorder = nil
     }
 
-    /// Hands the ride's heart rate over once, however the workout ended.
-    private func deliverHeartRate() {
+    /// Hands the heart rate of a saved workout over once. A discarded or failed one shares nothing.
+    private func deliverHeartRate(saved: Bool) {
         guard let trace = recorder?.trace else { return }
         recorder = nil
-        onHeartRate?(trace)
+        if saved { onHeartRate?(trace) }
     }
 
     private func finish(at date: Date) async {
@@ -173,14 +190,14 @@ final class RideWorkout: NSObject {
         var saved = false
         do {
             try await builder.endCollection(at: date)
-            if savesToHealth {
+            if savesToHealth, !discarding {
                 _ = try await builder.finishWorkout()
                 saved = true
             } else { builder.discardWorkout() }
         } catch {
             logger.error("Workout save failed, code \((error as NSError).code).")
         }
-        deliverHeartRate()
+        deliverHeartRate(saved: saved)
         if let startDate {
             summary = Summary(duration: date.timeIntervalSince(startDate), energy: energy, savedToHealth: saved)
         }
@@ -191,7 +208,8 @@ final class RideWorkout: NSObject {
         guard phase != .idle else { return }
         let reason: Ending = riderEnding ? .rider : .system
         if reason == .system { problem = "Workout ended" }
-        deliverHeartRate()
+        // Ended without finishing, so not saved: its readings go.
+        deliverHeartRate(saved: false)
         detach()
         phase = .idle
         onEnd?(reason)

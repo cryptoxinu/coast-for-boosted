@@ -3,11 +3,11 @@
 
   python3 Tools/PlanData/build.py <cache-dir> Coast/PlanData
 
-The cache directory keeps the raw downloads (about 110 MB). Delete it to refresh. Rerun when the MTA
-publishes a new schedule: the transit files carry the last day they cover, and the app stops
-using them after that day. The app credits each source under the Plan map's bicycle button.
+Writes PlanStreets.json and PlanElevation.json. The cache directory keeps the raw downloads. Delete it to
+refresh. Transit comes from
+Tools/Timetable; build 19's PlanSubway and PlanBus files are made by Tools/Relay/legacy_schedule.py.
 """
-import base64, collections, csv, datetime, io, json, math, pathlib, statistics, struct, sys, urllib.parse, urllib.request, zipfile, zlib
+import base64, collections, json, math, pathlib, struct, sys, urllib.parse, urllib.request, zlib
 
 NYC = 'https://data.cityofnewyork.us/resource/'
 BIKES = NYC + 'mzxg-pwib.geojson?$limit=60000'
@@ -17,7 +17,11 @@ RATINGS = NYC + '6yyb-pb25.json?' + urllib.parse.urlencode({
 POOR = NYC + '6yyb-pb25.json?' + urllib.parse.urlencode({
     '$select': 'oftcode,systemrating,inspection,the_geom',
     '$where': "inspection>'2023-01-01' AND systemrating>0 AND systemrating<4", '$limit': 100000})
-STATIONS = 'https://data.ny.gov/resource/39hk-dx4f.json?$limit=2000'
+# Busy roads: truck routes (the arterial network), streets posted 30 to 45 mph, and Vision Zero priority corridors.
+BUSY = {name: NYC + f'{dataset}.geojson?' + urllib.parse.urlencode({**query, '$limit': limit}) for name, dataset, query, limit in (
+    ('trucks', 'jjja-shxy', {}, 60000),
+    ('fast', '5mad-ntua', {'$where': "postvz_sl in('30','35','40','45')"}, 60000),
+    ('corridors', '36nr-7fbp', {}, 1000))}
 WEST, SOUTH, EAST, NORTH, COLUMNS, ROWS = -74.26, 40.49, -73.69, 40.92, 570, 430  # Square cells, or the server widens the box.
 ELEVATION = ('https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage?'
              f'bbox={WEST},{SOUTH},{EAST},{NORTH}&bboxSR=4326&imageSR=4326&size={COLUMNS},{ROWS}'
@@ -110,6 +114,30 @@ def lane_class(p):
     return 'shared'
 
 
+def count(cache, name, url):
+    """The row count the source reports for the same query, so a capped download can't pass as complete."""
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    where = {'$where': query['$where'][0]} if '$where' in query else {}
+    base = url.split('.geojson')[0] + '.json?'
+    return int(json.loads(fetch(cache, name + '-count.json', base + urllib.parse.urlencode({'$select': 'count(*)', **where})))[0]['count'])
+
+
+def busy(cache):
+    lines = []
+    for name, url in BUSY.items():
+        features = json.loads(fetch(cache, name + '.geojson', url))['features']
+        expected = count(cache, name, url)
+        if len(features) != expected:
+            raise ValueError(f'{name}: {len(features)} of {expected} rows')
+        found = [line for f in features if f['geometry']
+                 for line in (f['geometry']['coordinates'] if f['geometry']['type'] == 'MultiLineString' else [f['geometry']['coordinates']])
+                 if len(line) > 1]
+        if not found:
+            raise ValueError(f'{name}: no lines')
+        lines += found
+    return lines
+
+
 def streets(cache):
     groups, bikes = collections.defaultdict(list), json.loads(fetch(cache, 'bike.geojson', BIKES))['features']
     for f in bikes:
@@ -126,109 +154,9 @@ def streets(cache):
         if row.get('the_geom') and row['inspection'] == latest.get(code) and code not in seen:
             seen.add(code)
             groups['poor'] += [l for l in row['the_geom']['coordinates'] if len(l) > 1]
+    groups['busy'] = busy(cache)
     print({k: len(v) for k, v in groups.items()})
     return {k: [encode(simplify(line)) for line in join(v)] for k, v in sorted(groups.items())}
-
-
-def minutes(text):
-    h, m, s = text.split(':')
-    return int(h) * 60 + int(m) + int(s) / 60
-
-
-def typical_days(cal, exceptions):
-    """Services on an ordinary Wednesday, Saturday and Sunday inside the timetable's dates."""
-    first, last = max(c['start_date'] for c in cal if c['sunday'] == '1'), max(c['end_date'] for c in cal)
-    first = max(first, datetime.date.today().strftime('%Y%m%d'))
-    special = collections.Counter(x['date'] for x in exceptions)
-    result = {}
-    for kind, weekday, column in (('W', 2, 'wednesday'), ('A', 5, 'saturday'), ('U', 6, 'sunday')):
-        day = datetime.datetime.strptime(first, '%Y%m%d').date()
-        days = [day + datetime.timedelta(d) for d in range(28)]
-        days = [d for d in days if d.weekday() == weekday and d.strftime('%Y%m%d') <= last]
-        days.sort(key=lambda d: special[d.strftime('%Y%m%d')])
-        if not days:
-            continue
-        date = days[0].strftime('%Y%m%d')
-        active = {c['service_id'] for c in cal if c[column] == '1' and c['start_date'] <= date <= c['end_date']}
-        for x in exceptions:
-            if x['date'] == date:
-                (active.add if x['exception_type'] == '1' else active.discard)(x['service_id'])
-        result[kind] = active
-    return result, last
-
-
-EXPRESS = ('BM', 'BXM', 'QM', 'SIM', 'X')  # The MTA bars personal electric vehicles from express buses.
-
-
-def network(cache, feeds, bus):
-    stops, patterns, links, through, holidays = {}, collections.defaultdict(list), {}, [], {}
-    names = {}
-    for feed in feeds:
-        url = f'https://rrgtfsfeeds.s3.amazonaws.com/{feed}.zip'
-        archive = zipfile.ZipFile(io.BytesIO(fetch(cache, feed + '.zip', url)))
-        read = lambda name: csv.DictReader(io.TextIOWrapper(archive.open(name), 'utf-8-sig'))
-        here = {s['stop_id']: s for s in read('stops.txt')}
-        parent = lambda i: here[i].get('parent_station') or i
-        exceptions = list(read('calendar_dates.txt'))
-        cal = list(read('calendar.txt'))
-        days, last = typical_days(cal, exceptions)
-        through.append(last)
-        if not bus:
-            kinds = {c['service_id']: 'W' if c['monday'] == '1' else 'A' if c['saturday'] == '1' else 'U' for c in cal}
-            holidays = {x['date']: kinds.get(x['service_id'], 'U') for x in exceptions if x['exception_type'] == '1'}
-        for r in read('routes.txt'):
-            names[r['route_id']] = r['route_short_name'] or r['route_id']
-        trips = {t['trip_id']: t for t in read('trips.txt')
-                 if any(t['service_id'] in s for s in days.values())
-                 and not (bus and names[t['route_id']].upper().startswith(EXPRESS))}
-        times = collections.defaultdict(list)
-        for r in read('stop_times.txt'):
-            if r['trip_id'] in trips:
-                times[r['trip_id']].append((int(r['stop_sequence']), parent(r['stop_id']), minutes(r['departure_time'])))
-        for trip, rows in times.items():
-            rows.sort()
-            t = trips[trip]
-            seen = []
-            for _, s, m in rows:  # A loop back to the first stop would confuse the router.
-                if s not in [x for x, _ in seen]:
-                    seen.append((s, m))
-            for kind, services in days.items():
-                if t['service_id'] in services and len(seen) > 1:
-                    patterns[(t['route_id'], tuple(s for s, _ in seen))].append((kind, [m for _, m in seen], t['trip_headsign']))
-        for key in {s for _, seq in patterns for s in seq} - stops.keys():
-            if key in here:
-                stops[key] = here[key]
-        if not bus:
-            for x in read('transfers.txt'):
-                a, b = parent(x['from_stop_id']), parent(x['to_stop_id'])
-                if a != b:
-                    links[(a, b)] = round(int(x['min_transfer_time'] or 180) / 60, 1)
-    ada = {} if bus else {s['gtfs_stop_id']: int(s['ada']) for s in json.loads(fetch(cache, 'stations.json', STATIONS))}
-    kept = {k: v for k, v in patterns.items() if len(v) >= (4 if bus else 1)}
-    ids = sorted({s for _, seq in kept for s in seq})
-    index = {s: i for i, s in enumerate(ids)}
-    out = []
-    for (route, seq), runs in sorted(kept.items()):
-        offsets = [round(statistics.median(r[1][i] - r[1][0] for r in runs), 1) for i in range(len(seq))]
-        counts = {}
-        for kind, clock, _ in runs:
-            counts.setdefault(kind, [0] * 30)[min(29, int(clock[0] // 60))] += 1
-        out.append({'r': names[route] if bus else route, 'h': collections.Counter(r[2] for r in runs).most_common(1)[0][0],
-                    's': [index[s] for s in seq], 'm': offsets, 'n': counts})
-    print(len(ids), 'stops', len(out), 'patterns', 'through', min(through))
-    return {'through': min(through), 'holidays': holidays,
-            'stations': [[s, stops[s]['stop_name'], round(float(stops[s]['stop_lat']), 5),
-                          round(float(stops[s]['stop_lon']), 5), 1 if bus else ada.get(s, 0)] for s in ids],
-            'patterns': out, 'transfers': [[index[a], index[b], m] for (a, b), m in sorted(links.items())
-                                           if a in index and b in index]}
-
-
-def subway(cache):
-    return network(cache, ['gtfs_subway'], bus=False)
-
-
-def buses(cache):
-    return network(cache, ['gtfs_m', 'gtfs_b', 'gtfs_bx', 'gtfs_q', 'gtfs_si', 'gtfs_busco'], bus=True)
 
 
 def elevation(cache):
@@ -277,8 +205,8 @@ def elevation(cache):
 if __name__ == '__main__':
     cache, target = map(pathlib.Path, sys.argv[1:3])
     cache.mkdir(parents=True, exist_ok=True)
-    wanted = set(sys.argv[3:])  # Optional names, such as PlanBus
-    for name, build in (('PlanStreets', streets), ('PlanSubway', subway), ('PlanBus', buses), ('PlanElevation', elevation)):
+    wanted = set(sys.argv[3:])  # Optional names, such as PlanStreets
+    for name, build in (('PlanStreets', streets), ('PlanElevation', elevation)):
         if wanted and name not in wanted:
             continue
         text = json.dumps(build(cache), separators=(',', ':'), ensure_ascii=False)

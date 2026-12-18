@@ -35,7 +35,10 @@ struct CoastWatchApp: App {
                     bridge.start()
                     ride.workout.recover()
                 }
-                .onChange(of: phase, initial: true) { _, phase in bridge.foreground = phase == .active }
+                .onChange(of: phase, initial: true) { _, phase in
+                    bridge.foreground = phase == .active
+                    if phase == .active { bridge.refreshNav() }
+                }
                 .onChange(of: visible, initial: true) { _, active in
                     if active { bridge.requestUpdate() } else { bridge.pauseRequests() }
                 }

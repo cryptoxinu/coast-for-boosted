@@ -6,5 +6,6 @@ struct CoastWidgets: WidgetBundle {
     var body: some Widget {
         BoardWidget()
         RideActivityWidget()
+        TripActivityWidget()
     }
 }

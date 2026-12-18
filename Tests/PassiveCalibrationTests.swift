@@ -249,21 +249,22 @@ final class PassiveCalibrationTests: XCTestCase {
         XCTAssertEqual(BatteryView.calibration(none), "Not yet")
         XCTAssertEqual(none.confidence, .learning)
         let one = try estimate([try ride(range: 6)], [])
-        XCTAssertEqual(BatteryView.calibration(one), "Learning · 1 ride")
+        XCTAssertEqual(BatteryView.calibration(one), "1 ride · Learning")
         let many = try estimate(try (1...4).map { try ride(range: 6, spent: 30, daysAgo: Double($0)) },
                                 (1...11).map { trip(range: 6, spent: 25, daysAgo: Double($0) + 0.5) })
-        XCTAssertEqual(BatteryView.calibration(many), "Precise · 4 rides, 11 trips")
+        XCTAssertEqual(BatteryView.calibration(many), "4 rides, 11 trips · Precise")
         // Effective sample size, in clean 3-mile rides: trips count for less than rides.
         let effective = model(rides: try (1...4).map { try ride(range: 6, spent: 30, daysAgo: Double($0)) },
                               trips: (1...11).map { trip(range: 6, spent: 25, daysAgo: Double($0) + 0.5) }).rates[2].effective
         XCTAssertTrue((2...15).contains(effective), "\(effective)")
         XCTAssertEqual(BatteryView.calibration(try estimate(try (1...2).map { try ride(range: 6, spent: 30, daysAgo: Double($0)) }, [])),
-                       "Good · 2 rides")
+                       "2 rides · Good")
         // Passive trips carry more doubt, so three of them are still learning.
         let trips = try estimate([], (1...3).map { trip(range: 6, spent: 25, daysAgo: Double($0)) })
-        XCTAssertEqual(BatteryView.calibration(trips), "Learning · 3 trips")
-        XCTAssertEqual(BatteryView.footer(reserve: 15), "Learns from every ride, recorded or not. Open Coast before and after riding, " +
-                       "or keep it connected. Rated is the original Boosted figure for stock wheels. Both stop at your 15% reserve.")
+        XCTAssertEqual(BatteryView.calibration(trips), "3 trips · Learning")
+        // Screens M4 and M5: the counts lead under "Learned from", and the footer is one plain line.
+        XCTAssertEqual(BatteryView.footer(reserve: 15),
+                       "Learns from your rides. Rated is Boosted’s original figure for stock wheels. Both stop at your 15% reserve.")
     }
 
     func testBuildingFromFiveHundredSamplesIsFast() throws {
@@ -305,6 +306,70 @@ final class PassiveCalibrationTests: XCTestCase {
         XCTAssertEqual(session.rangeModel.rates[2].origin, .rides(1))
         let saved = try XCTUnwrap(store.data(forKey: "garage"))
         XCTAssertEqual(try JSONDecoder().decode(Preferences.self, from: saved).calibration?.trips, [trip], "Saved with the rest")
+    }
+
+    /// Forget board purges what passive calibration learned from that board (its trips, charge
+    /// events, point chain and charge rate) and nothing else. The rate learned before rates were kept per board can't
+    /// be told apart by board, so it goes too. After a restart, the same board paired again starts with nothing old,
+    /// another board keeps its own, and the rider's recorded rides stay.
+    @MainActor
+    func testForgettingABoardPurgesItsPassiveLearningOnly() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let a = UUID(), b = UUID(), setup = Preferences().setup, now = Date.now
+        let probe = BoardSession(defaults: store)
+        probe.simulateConnection(board: .demo, id: a)
+        let pack = String(probe.source.split(separator: "/").last ?? "")
+        probe.disconnect(forget: false)
+        func source(_ board: UUID) -> String { board.uuidString + "/" + pack }
+        func trip(_ board: UUID) -> CalibrationTrip {
+            CalibrationTrip(source: source(board), setup: setup, mode: 2, miles: 2, initial: 90, remaining: 70,
+                            start: now.addingTimeInterval(-3600), end: now.addingTimeInterval(-1800), hidden: 0)
+        }
+        func charge(_ board: UUID) -> ChargeEvent {
+            ChargeEvent(source: source(board), date: t0, from: 40, to: 90, minutes: 45, kind: .seen)
+        }
+        func chain(_ board: UUID) -> PointChain {
+            let point = point(80, link: linkA, wheels: setup, source: source(board))
+            return PointChain(anchor: point, last: point)
+        }
+        let watched = ChargeRate(points: [30, 10], minutes: [20, 20])
+        var learned = PassiveCalibration(trips: [trip(a), trip(b)], charges: [charge(a), charge(b)], chargeRate: watched)
+        learned.chains = [a.uuidString: chain(a), b.uuidString: chain(b)]
+        learned.chargeRates = [a.uuidString: watched, b.uuidString: watched]
+        var board = Snapshot.demo
+        board.ingest(.modeCount, [5])
+        board.ingest(.mode, [2])
+        board.ingest(.battery, [90])
+        let ridden = try XCTUnwrap(Ride(board: board, source: source(a), setup: setup, at: now.addingTimeInterval(-7200)))
+
+        let session = BoardSession(defaults: store)
+        session.simulateConnection(board: .demo, id: a)
+        session.prefs.calibration = learned
+        session.prefs.rides = [ridden]
+        XCTAssertEqual(session.shownRange?.estimate.trips, 1, "A's passive trip counts before Forget")
+        session.disconnect(forget: true)
+
+        func check(_ session: BoardSession, _ name: String, file: StaticString = #filePath, line: UInt = #line) {
+            let kept = session.prefs.calibration
+            XCTAssertEqual(kept?.trips, [trip(b)], name, file: file, line: line)
+            XCTAssertEqual(kept?.charges, [charge(b)], name, file: file, line: line)
+            XCTAssertEqual(kept?.chains.keys.sorted(), [b.uuidString], name, file: file, line: line)
+            XCTAssertEqual(kept?.rate(for: a.uuidString), ChargeRate(), "A's charging is forgotten: \(name)", file: file, line: line)
+            XCTAssertEqual(kept?.rate(for: b.uuidString), watched, "B keeps its own, rebuilt without the pool: \(name)",
+                           file: file, line: line)
+            XCTAssertEqual(session.prefs.rides, [ridden], "Recorded rides are the rider's: \(name)", file: file, line: line)
+        }
+        check(session, "at once")
+        let restarted = BoardSession(defaults: store)
+        check(restarted, "after a restart")
+        restarted.simulateConnection(board: .demo, id: a)
+        XCTAssertEqual(restarted.shownRange?.estimate.trips, 0, "Paired again, A's range has no old passive trip")
+        restarted.disconnect(forget: false)
+        let other = BoardSession(defaults: store)
+        other.simulateConnection(board: .demo, id: b)
+        XCTAssertEqual(other.shownRange?.estimate.trips, 1, "Another board keeps its passive trip")
     }
 
     /// A saved board that is away, with a last reading stored as `json`, and one passive trip from `source`.

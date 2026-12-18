@@ -140,7 +140,7 @@ enum WidgetMetric: String, Codable, CaseIterable, Sendable {
     var title: String {
         switch self {
         case .range: "Range"
-        case .odometer: "Odometer"
+        case .odometer: "Stock odometer"
         case .mode: "Mode"
         case .lights: "Beams"
         case .lastRide: "Last ride"
@@ -191,7 +191,7 @@ enum WidgetMetric: String, Codable, CaseIterable, Sendable {
 
 /// Widgets open a screen. They never carry a command or a parameter.
 enum CoastRoute: String, CaseIterable, Sendable {
-    case board, rides, beams
+    case board, rides, beams, trip
 
     var url: URL { URL(string: "coast://" + rawValue)! }
 

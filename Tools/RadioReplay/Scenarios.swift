@@ -200,6 +200,11 @@ import Foundation
     }
 }
 
+extension BoardSession {
+    /// The saved board `id` lost its pairing. Replay support only: the app reads `status`.
+    func needsPairing(_ id: UUID) -> Bool { hold == .pairing && id == savedID }
+}
+
 @main @MainActor struct Replay {
     static var count = 0
     static let only = ProcessInfo.processInfo.arguments.dropFirst().first
@@ -232,7 +237,9 @@ import Foundation
         lapses()
         linkFixes()
         passive()
+        energy()
         budget()
+        release20()
         // Reproductions that fail until their fixes land. Only run when asked for by name.
         if only?.contains("known failure") == true { knownFailures() }
         FileHandle.standardOutput.write(Data("\(count) scenarios passed\n".utf8))
@@ -679,6 +686,8 @@ import Foundation
             r.open()
             precondition(r.connects == n)
             r.s.scan()
+            // While it scans, How to pair still shows the saved board's recovery steps.
+            precondition(r.s.status != .pairAgain && r.s.pairingSteps.again, "\(r.s.status), \(r.s.pairingSteps)")
             r.advance(21)
             precondition(r.s.needsPairing(r.peer.identifier) && r.connects == n)
             r.s.scan()
@@ -699,6 +708,35 @@ import Foundation
             r.s.pair(r.peer.identifier)
             r.failToConnect(.peerRemovedPairingInformation)
             precondition(r.s.forgetDeviceFirst && r.s.status == .pairAgain)
+        }
+        run("Two pairing failures before the first save, then Pair Again puts Forget first") { r in
+            precondition(r.s.savedID == nil)
+            r.failToConnect(.peerRemovedPairingInformation)
+            precondition(r.s.status == .pairAgain, "\(r.s.status)")
+            precondition(r.s.pairingSteps == PairingSteps(again: true, forgetFirst: false), "Pair Again opened \(r.s.pairingSteps)")
+            r.s.scan()
+            r.advertise(r.peer)
+            r.s.pair(r.peer.identifier)
+            r.failToConnect(.peerRemovedPairingInformation)
+            precondition(r.s.status == .pairAgain && r.s.savedID == nil && r.s.hold == .none)
+            precondition(r.s.pairingSteps.steps.first == PairingSteps.forget && r.s.pairingSteps.title == "Pair again",
+                         "Pair Again opened \(r.s.pairingSteps)")
+            // Another board's first refusal starts its own count. Neither board is saved or trusted.
+            let other = CBPeripheral()
+            r.s.scan()
+            r.advertise(other)
+            r.s.pair(other.identifier)
+            other.state = .disconnected
+            r.s.centralManager(r.central, didFailToConnect: other, error: err(.peerRemovedPairingInformation))
+            precondition(r.s.status == .pairAgain && r.s.pairingSteps == PairingSteps(again: true, forgetFirst: false),
+                         "Another board: \(r.s.status), \(r.s.pairingSteps)")
+            precondition(r.s.savedID == nil && r.s.baseline == nil && r.defaults.string(forKey: "pairingLost") == nil)
+            // The first board pairs at last and is saved read-only, as any first link.
+            r.s.scan()
+            r.advertise(r.peer)
+            r.s.pair(r.peer.identifier)
+            r.firstLink()
+            precondition(r.s.savedID == r.peer.identifier && r.s.pairingSteps == PairingSteps())
         }
         run("P0-11 repeated read refusal offers pairing") { r in
             r.firstLink()

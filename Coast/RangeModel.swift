@@ -1,14 +1,18 @@
 import Foundation
 
-/// What a trip adds to the rider's usual energy use. Climb and descent are metres for the whole leg.
+/// What a trip adds to the owner's usual energy use. Climb and descent are metres for the whole leg.
 struct TripConditions: Equatable, Sendable {
     var climb = 0.0
     var descent = 0.0
     var celsius: Double?
     var headwindMPH = 0.0
+    /// False when part of the skating has no elevation data, so `climb` and `descent` may miss a hill.
+    var hillsKnown = true
+    /// Stops and restarts traffic adds to this leg. Only ever adds use, and never mirrors onto the way back.
+    var extraRestarts = 0.0
 
     var reversed: TripConditions {
-        TripConditions(climb: descent, descent: climb, celsius: celsius, headwindMPH: -headwindMPH)
+        TripConditions(climb: descent, descent: climb, celsius: celsius, headwindMPH: -headwindMPH, hillsKnown: hillsKnown)
     }
 }
 
@@ -28,7 +32,14 @@ struct TripUsage: Codable, Equatable, Sendable {
 /// The only thing the planner needs from an energy model. A per-ride analysis can replace `RangeModel`.
 protocol TripEnergy: Sendable {
     var modeCount: Int { get }
-    func usage(miles: Double, mode: Int, conditions: TripConditions) -> TripUsage?
+    /// `charge` is the level the trip starts from, so the charge bands it crosses apply. Nil uses a typical pack.
+    func usage(miles: Double, mode: Int, conditions: TripConditions, charge: Double?) -> TripUsage?
+}
+
+/// A starting range the owner set by hand, and the mode it describes.
+struct ChosenRange: Codable, Equatable, Sendable {
+    let miles: Double
+    let mode: Int
 }
 
 struct RangeEstimate: Equatable, Sendable {
@@ -46,6 +57,8 @@ struct RangeEstimate: Equatable, Sendable {
     let rides: Int
     let trips: Int
     let confidence: RangeModel.Confidence
+    /// When the newest ride or passive trip the model learned from ended.
+    let learned: Date?
 }
 
 /// Coast's one range model: a small Kalman filter over log(points per mile). It starts from the original
@@ -124,6 +137,8 @@ struct RangeModel: TripEnergy, Equatable {
     /// Forecast wind is measured 10 m up in the open. Streets feel about a third of it.
     private static let streetWind = 0.35
     private static let typicalClimbPerMile = 8.0
+    /// Extra doubt when part of the route has no elevation data: an unseen bridge is about this much of a trip.
+    static let unknownHills = 0.1
 
     let rates: [Rate]
     let rated: [Double]?
@@ -138,19 +153,29 @@ struct RangeModel: TripEnergy, Equatable {
     let bands: [Double]
     let rides: Int
     let trips: Int
-    /// Today's range over the first month's, same mode, wheels and temperature. Nil before 30 days and 8 samples, 5 in the first month.
+    /// Today's range over the first month's, same mode and wheels, both in mild weather. Nil before 30 days and 8 samples, 5 in the first month.
     let health: Double?
+    let learned: Date?
     private let packWh: Double
     /// Top speed per mode, for the air the rider pushes.
     private let topMPH: [Double]
+    /// Wheel and pulley speed against stock, for the air the rider pushes.
+    private let factor: Double
+    /// The cold term of the weather the recent samples were ridden in. `rates` include it, so Board's range is for
+    /// the conditions the rider has been riding in, and a forecast charges only the difference. A sample without a
+    /// temperature counts as mild: the fit can't see its cold, so a forecast's cold is charged in full rather than
+    /// risk promising a winter rider too much.
+    let typicalCold: Double
+    /// Full-charge miles per mode in mild weather: what a hand-set range describes, like the prior it replaces.
+    let mildMiles: [Double]
     var modeCount: Int { rates.count }
 
-    /// `chosen` is a starting range the rider set by hand. It describes the current mode.
+    /// `chosen` is a starting range the rider set by hand. It describes the mode it names.
     /// `model` is the shown model, nil before one is detected. Top speeds follow `setup.model`.
     /// `now` ages the estimate to today; nil stops at the newest sample.
     init(history: [Ride], trips passive: [CalibrationTrip] = [], source: String, setup: Setup, modes: Int,
          current: Int? = nil, capacity: UInt32? = nil, model: BoardModel? = nil, pack: Int? = nil,
-         chosen: Double? = nil, now: Date? = nil) {
+         chosen: ChosenRange? = nil, now: Date? = nil) {
         let speeds = setup.model.topMPH
         topMPH = speeds
         let count = min(max(0, modes), speeds.count)
@@ -158,15 +183,18 @@ struct RangeModel: TripEnergy, Equatable {
         // An unknown pack counts as the small one, so a guess can't promise too much.
         let ratio = known ?? 1
         packWh = 95 * ratio
+        factor = setup.factor
         rated = known.map { ratio in (0..<count).map { Boosted.miles(mode: $0, ratio: ratio) } }
         // Different gearing changes the mode's real top speed, and with it the air the rider pushes.
         func prior(_ mode: Int, _ wheels: Setup) -> Double {
             100 / Boosted.miles(mode: mode, ratio: ratio) * Self.force(speeds[mode], speed: wheels.factor) / Self.force(speeds[mode])
         }
         let anchor = count > 0 ? min(max(0, current ?? 2), count - 1) : 0
-        let scale = chosen.flatMap { $0 > 0 && count > 0 ? 100 / $0 / prior(anchor, setup) : nil } ?? 1
+        let scale = chosen.flatMap { $0.miles > 0 && count > 0 ? 100 / $0.miles / prior(min(max(0, $0.mode), count - 1), setup) : nil } ?? 1
 
-        let samples = Self.samples(history.filter { $0.source == source }, trips: passive.filter { $0.source == source })
+        // Rides and trips on today's parts count at today's calibration, so a calibration tweak keeps the learning.
+        let samples = Self.samples(history.filter { $0.source == source }.map { $0.measured(for: setup) },
+                                   trips: passive.filter { $0.source == source }.map { $0.measured(for: setup) })
             .filter { $0.mode < count }
         var setups = [setup]
         for sample in samples where !setups.contains(sample.setup) { setups.append(sample.setup) }
@@ -179,8 +207,13 @@ struct RangeModel: TripEnergy, Equatable {
         bands = [fit.state.mean[layout.mid], fit.state.mean[layout.low]]
         rides = samples.filter { $0.kind == .ride }.reduce(0) { $0 + $1.count }
         trips = samples.filter { $0.kind == .trip }.reduce(0) { $0 + $1.count }
-        let typical: (Int) -> [(Int, Double)] = { mode in
+        learned = samples.last?.date
+        let recent = Self.recentCold(samples, now: now)
+        typicalCold = recent
+        /// A typical trip in `mode` on today's setup, ridden in weather with this cold term.
+        func typical(_ mode: Int, cold: Double = recent) -> [(Int, Double)] {
             [(0, 1), (layout.mode(mode), 1), (layout.setup(0), 1), (layout.mid, Self.fullShares.mid), (layout.low, Self.fullShares.low)]
+                + (cold > 0 ? [(layout.cold, cold)] : [])
         }
         let here = (0..<count).map { mode in samples.filter { $0.mode == mode && $0.setup == setup }.reduce(0) { $0 + $1.count } }
         rates = (0..<count).map { mode in
@@ -196,10 +229,12 @@ struct RangeModel: TripEnergy, Equatable {
                         spread: (variance + fit.scatter * fit.scatter).squareRoot(), origin: origin,
                         effective: max(0, information) * fit.scatter * fit.scatter)
         }
-        // A month with few samples still leans on the prior, which would read as a change in the pack.
+        mildMiles = (0..<count).map { mode in 100 / exp(log(prior(mode, setup)) + fit.state.value(typical(mode, cold: 0))) }
+        // A month with few samples still leans on the prior, which would read as a change in the pack. Both are
+        // compared in mild weather: what the fit learns about the cold is the season, not the pack.
         if samples.count >= 8, let first = samples.first?.date, let early = fit.early, count > 0,
            samples.filter({ $0.date.timeIntervalSince(first) <= 30 * 86400 }).count >= Self.firstMonthSamples {
-            let h = typical(anchor)
+            let h = typical(anchor, cold: 0)
             health = exp(early.value(h) - fit.state.value(h))
         } else { health = nil }
     }
@@ -227,18 +262,32 @@ struct RangeModel: TripEnergy, Equatable {
     /// until they use 10 points.
     static func samples(_ history: [Ride], trips: [CalibrationTrip] = []) -> [Sample] {
         struct Part { let kind: Sample.Kind; let mode: Int; let setup: Setup; let miles: Double; let initial: Int
-                      let remaining: Int; let hidden: Double; let date: Date; let alone: Bool }
-        var parts: [Part] = history.compactMap { ride in
-            guard let mode = ride.mode else { return nil }
-            let short = !ride.interrupted && ride.clean && (0..<10).contains(ride.spent) && ride.miles >= 0.2 &&
-                ride.duration > 0 && ride.miles / ride.duration * 3600 <= 45
-            guard ride.eligible || short else { return nil }
-            return Part(kind: .ride, mode: mode, setup: ride.setup, miles: ride.miles, initial: ride.initial,
-                        remaining: ride.remaining, hidden: 0, date: ride.end, alone: ride.eligible)
+                      let remaining: Int; let hidden: Double; let date: Date; let alone: Bool; let celsius: Double? }
+        var parts: [Part] = history.flatMap { ride -> [Part] in
+            let steady = !ride.interrupted && ride.clean && ride.duration > 0 && ride.miles / ride.duration * 3600 <= 45
+            let celsius = ride.celsius.flatMap { Ride.temperatures.contains($0) ? $0 : nil }
+            // A ride that changed mode teaches each mode from its own stretch.
+            if let segments = ride.segments {
+                guard steady else { return [] }
+                return segments.indices.map { index in
+                    let start = segments[index], next = segments.indices.contains(index + 1) ? segments[index + 1] : nil
+                    let ticks = (next?.ticks ?? ride.ticks) - start.ticks, remaining = next?.battery ?? ride.remaining
+                    let miles = ride.setup.miles(ticks: Double(ticks))
+                    return Part(kind: .ride, mode: start.mode, setup: ride.setup, miles: miles, initial: start.battery,
+                                remaining: remaining, hidden: 0, date: ride.end, alone: start.battery - remaining >= 10 && miles >= 0.5,
+                                celsius: celsius)
+                }
+            }
+            guard let mode = ride.mode else { return [] }
+            let short = steady && (0..<10).contains(ride.spent) && ride.miles >= 0.2
+            guard ride.eligible || short else { return [] }
+            return [Part(kind: .ride, mode: mode, setup: ride.setup, miles: ride.miles, initial: ride.initial,
+                         remaining: ride.remaining, hidden: 0, date: ride.end, alone: ride.eligible, celsius: celsius)]
         }
         parts += trips.map { trip in
             Part(kind: .trip, mode: trip.mode, setup: trip.setup, miles: trip.miles, initial: trip.initial,
-                 remaining: trip.remaining, hidden: trip.hidden, date: trip.end, alone: trip.spent >= 10)
+                 remaining: trip.remaining, hidden: trip.hidden, date: trip.end, alone: trip.spent >= 10,
+                 celsius: trip.celsius.flatMap { Ride.temperatures.contains($0) ? $0 : nil })
         }
         var result: [Sample] = []
         var pools: [(key: Part, parts: [Part])] = []
@@ -246,10 +295,13 @@ struct RangeModel: TripEnergy, Equatable {
             let spent = group.reduce(0) { $0 + $1.initial - $1.remaining }, miles = group.reduce(0) { $0 + $1.miles }
             guard spent > 0, miles > 0, (1...25).contains(miles * 100 / Double(spent)), let first = group.first else { return nil }
             let shares = group.map { bandPoints(from: $0.initial, to: $0.remaining) }
+            // A pool's temperature is its parts' average by points spent. A part without one counts as mild, as the fit treats it.
+            let celsius = group.contains { $0.celsius != nil }
+                ? group.reduce(0) { $0 + Double($1.initial - $1.remaining) * ($1.celsius ?? Self.mild) } / Double(spent) : nil
             return Sample(rate: Double(spent) / miles, spent: spent, count: group.count, kind: first.kind,
                           date: group.map(\.date).max() ?? first.date, mode: first.mode, setup: first.setup,
                           midPoints: shares.reduce(0) { $0 + $1.mid }, lowPoints: shares.reduce(0) { $0 + $1.low },
-                          hidden: group.reduce(0) { $0 + $1.hidden })
+                          hidden: group.reduce(0) { $0 + $1.hidden }, celsius: celsius)
         }
         for part in parts.sorted(by: { $0.date > $1.date }) {
             if part.alone {
@@ -278,10 +330,29 @@ struct RangeModel: TripEnergy, Equatable {
         return rolling + restarts + drag * air * air
     }
 
+    /// One extra stop and restart at the mode's cruise on this setup: ½·m·v², through 75% drive efficiency, less 35% back from regen.
+    private static func restartJoules(_ top: Double, speed factor: Double) -> Double {
+        let speed = top * 0.75 * 0.44704 * factor
+        return 0.5 * mass * speed * speed * (1 / 0.75 - 0.35)
+    }
+
+    /// Below this the cold starts to cost.
+    static let mild = 20.0
+    /// What the recent samples' weather costs, as `coldTerm`: their average by points spent over the 30 days before
+    /// `now`, or before the newest sample when `now` is nil. A sample without a temperature counts as mild, and so
+    /// does a month with no samples: after a long break, last winter's weather says nothing about today's.
+    static func recentCold(_ samples: [Sample], now: Date? = nil) -> Double {
+        guard let anchor = now ?? samples.last?.date else { return 0 }
+        let recent = samples.filter { anchor.timeIntervalSince($0.date) <= 30 * 86400 }
+        let points = recent.reduce(0.0) { $0 + Double($1.spent) }
+        guard points > 0 else { return 0 }
+        return recent.reduce(0.0) { $0 + Double($1.spent) * coldTerm($1.celsius) } / points
+    }
+
     /// Capacity lost to cold: half of the generic −18 °C figure, because the pack starts warm and heats in use.
     static func coldLoss(_ celsius: Double?) -> Double {
-        guard let celsius, celsius < 20 else { return 0 }
-        return min(0.25, 0.25 * (20 - celsius) / 38)
+        guard let celsius, celsius < mild else { return 0 }
+        return min(0.25, 0.25 * (mild - celsius) / 38)
     }
 
     /// The cold curve in log units, the term the model scales by `coldScale`.
@@ -291,21 +362,40 @@ struct RangeModel: TripEnergy, Equatable {
     /// keeps one long ride from outvoting several ordinary ones.
     static func lengthFactor(_ miles: Double) -> Double { (referenceMiles / min(12, max(1, miles))).squareRoot() }
 
-    func usage(miles: Double, mode: Int, conditions: TripConditions) -> TripUsage? {
+    /// A forecast's cold is charged against the weather the rates were learned in, `typicalCold`.
+    func usage(miles: Double, mode: Int, conditions: TripConditions, charge: Double? = nil) -> TripUsage? {
         guard rates.indices.contains(mode), miles.isFinite, miles >= 0 else { return nil }
         let rate = rates[mode]
         let top = topMPH[mode]
-        let wind = Self.force(top, headwind: conditions.headwindMPH * Self.streetWind * 0.44704) / Self.force(top)
-        let cold = Self.coldTerm(conditions.celsius)
+        let wind = Self.force(top, speed: factor, headwind: conditions.headwindMPH * Self.streetWind * 0.44704) / Self.force(top, speed: factor)
+        let cold = conditions.celsius.map { Self.coldTerm($0) - typicalCold } ?? 0
         let joulesPerPoint = packWh * 36
         let up = Self.mass * 9.81 / 0.75 / joulesPerPoint
         let down = Self.mass * 9.81 * 0.35 / joulesPerPoint
         let usual = miles * Self.typicalClimbPerMile
         // Learned rides already include ordinary hills. Charge only for the excess.
         let hills = max(0, conditions.climb * up - conditions.descent * down - usual * (up - down))
-        let doubt = rate.variance + scatter * scatter * Self.lengthFactor(miles) + pow(cold * coldDoubt, 2) + pow((wind - 1) / 3, 2)
-        return TripUsage(percent: (miles * rate.percentPerMile * wind + hills) * exp(coldScale * cold),
-                         spread: settled(doubt.squareRoot()))
+        let restarts = max(0, conditions.extraRestarts) * Self.restartJoules(top, speed: factor) / joulesPerPoint
+        let typical = (miles * rate.percentPerMile * wind + hills + restarts) * exp(coldScale * cold)
+        var percent = typical, empty = 0.0
+        if let charge {
+            // As Board's range does: the bands this trip spends, then the gauge's doubt near empty. Converges in a few steps.
+            for _ in 0..<4 { percent = typical * exp(band(from: charge, to: charge - percent)) }
+            empty = Self.lowChargeSpread * max(0, 20 - (charge - percent)) / 20
+        }
+        var doubt = rate.variance + scatter * scatter * Self.lengthFactor(miles) + pow(cold * coldDoubt, 2) + pow((wind - 1) / 3, 2)
+        doubt += empty * empty + (conditions.hillsKnown ? 0 : Self.unknownHills * Self.unknownHills)
+        return TripUsage(percent: percent, spread: settled(doubt.squareRoot()))
+    }
+
+    /// The learned charge-band correction, in log units, for charge spent from `top` down to `bottom`,
+    /// against the typical full pack the rates describe.
+    private func band(from top: Double, to bottom: Double) -> Double {
+        // A trip that would run past empty spends only what is left.
+        let bottom = max(0, bottom), used = top - bottom
+        let mid = max(0, min(top, 60) - max(bottom, 30)), low = max(0, min(top, 30) - max(bottom, 0))
+        let shares = used > 0 ? (mid: mid / used, low: low / used) : Self.fullShares
+        return (shares.mid - Self.fullShares.mid) * bands[0] + (shares.low - Self.fullShares.low) * bands[1]
     }
 
     /// Past misses replace the assumed error as they add up.
@@ -316,23 +406,21 @@ struct RangeModel: TripEnergy, Equatable {
         return ((3 * spread * spread + squares) / Double(3 + recent.count)).squareRoot()
     }
 
-    /// Miles left above the reserve in one mode, for the dashboard, widgets and planner.
+    /// Miles left above the reserve in one mode, for the dashboard, widgets and planner. Without `celsius`, in the
+    /// weather of the recent rides, as `usage` without a forecast.
     func range(mode: Int, charge: Int, reserve: Int, celsius: Double? = nil) -> RangeEstimate? {
         guard rates.indices.contains(mode) else { return nil }
-        let rate = rates[mode], cold = Self.coldTerm(celsius)
+        let rate = rates[mode], cold = celsius.map { Self.coldTerm($0) - typicalCold } ?? 0
         let top = min(100, max(0, charge)), bottom = min(top, max(0, reserve))
         let usable = Double(top - bottom)
         // The learned charge-band corrections for the part of the pack this range uses.
-        let points = Self.bandPoints(from: top, to: bottom)
-        let shares = usable > 0 ? (mid: points.mid / usable, low: points.low / usable) : Self.fullShares
-        let band = shares.mid * bands[0] + shares.low * bands[1] - Self.fullShares.mid * bands[0] - Self.fullShares.low * bands[1]
-        let miles = usable / (rate.percentPerMile * exp(band + coldScale * cold))
+        let miles = usable / (rate.percentPerMile * exp(band(from: Double(top), to: Double(bottom)) + coldScale * cold))
         let empty = Self.lowChargeSpread * Double(max(0, 20 - top)) / 20
         let doubt = rate.variance + scatter * scatter * Self.lengthFactor(miles) + pow(cold * coldDoubt, 2) + empty * empty
         let edge = exp(1.28 * settled(doubt.squareRoot()))
         return RangeEstimate(miles: miles, low: miles / edge, high: miles * edge, full: rate.miles,
                              rated: rated?[mode], ratedLeft: rated.map { $0[mode] * usable / 100 },
-                             rides: rides, trips: trips, confidence: rate.confidence)
+                             rides: rides, trips: trips, confidence: rate.confidence, learned: learned)
     }
 }
 
@@ -495,6 +583,17 @@ private struct Fit {
     }
 }
 
+extension CalibrationTrip {
+    /// This passive trip's miles at `setup`'s calibration, when it was ridden on the same parts, as `Ride.measured(for:)`.
+    func measured(for setup: Setup) -> CalibrationTrip {
+        guard self.setup.sameParts(as: setup), self.setup.calibration != setup.calibration, self.setup.calibration > 0 else { return self }
+        var parts = self.setup
+        parts.calibration = setup.calibration
+        return CalibrationTrip(source: source, setup: parts, mode: mode, miles: miles * setup.calibration / self.setup.calibration,
+                               initial: initial, remaining: remaining, start: start, end: end, hidden: hidden, celsius: celsius)
+    }
+}
+
 /// Skating time from the mode's speed, traffic lights on the route, and how this rider compares.
 struct SkatePace: Equatable, Sendable {
     // Project assumptions. NYC has about 15 to 20 blocks to the mile, so stops cost more than speed gains.
@@ -507,14 +606,20 @@ struct SkatePace: Equatable, Sendable {
     var scale = 1.0
     var rides = 0
     var topMPH = BoardModel.sharedTopMPH
+    /// The share of a driver's congestion delay this rider loses too. See `SkatePace.seconds`.
+    var alpha = SkatePace.trafficPrior
+    /// The prior share. A Coast assumption.
+    static let trafficPrior = 0.5
 
     init(factor: Double = 1, scale: Double = 1) { self.factor = factor; self.scale = scale }
 
     init(history: [Ride], source: String, setup: Setup) {
         factor = setup.factor
         topMPH = setup.model.topMPH
-        let logs = history.filter {
-            $0.source == source && $0.setup == setup && $0.clean && !$0.interrupted && $0.miles >= 0.5 && $0.duration > 60 && $0.mode != nil
+        let measured: [Ride] = history.map { $0.measured(for: setup) }
+        let logs = measured.filter {
+            $0.source == source && $0.setup == setup && $0.clean && !$0.interrupted && $0.segments == nil && $0.miles >= 0.5
+                && $0.duration > 60 && $0.mode != nil
         }.sorted { $0.start > $1.start }.prefix(15).compactMap { ride -> Double? in
             let ratio = log(ride.duration / 60 / minutes(miles: ride.miles, quality: nil, mode: ride.mode ?? 2))
             // More than about twice the expected time means a stop along the way, not a slow rider.
@@ -532,16 +637,14 @@ struct SkatePace: Equatable, Sendable {
     func mph(mode: Int) -> Double { 60 / minutes(miles: 1, quality: nil, mode: mode) }
 }
 
-extension Preferences {
-    /// The starting range, only if the rider set one for these parts.
-    var chosenRange: Double? { baselines[setup.key] }
-}
-
 extension BoardSession {
     /// Rides from this board, newest first.
-    private var ownRides: [Ride] {
-        guard let key = demo ? "demo" : savedID?.uuidString else { return [] }
-        return prefs.rides.filter { $0.source == key || $0.source.hasPrefix(key + "/") }.sorted { $0.start > $1.start }
+    var ownRides: [Ride] { prefs.rides.filter(owns).sorted { $0.start > $1.start } }
+
+    /// Whether `ride` was recorded on this board.
+    func owns(_ ride: Ride) -> Bool {
+        guard let key = recordKey else { return false }
+        return ride.source == key || ride.source.hasPrefix(key + "/")
     }
     /// Passive trips from this board, newest first.
     private var ownTrips: [CalibrationTrip] {
@@ -566,15 +669,30 @@ extension BoardSession {
               let away = rangeModel.range(mode: mode, charge: charge, reserve: prefs.reserve) else { return nil }
         return (away, false)
     }
+    /// What Wheel settings calls automatic: the mode the estimate is for and its mild-weather full-charge miles, inside
+    /// the stepper's bounds. Saving it as a hand-set range then changes nothing, in any season.
+    var automaticRange: ChosenRange {
+        let model = rangeModel
+        let mode = min(lastMode ?? 2, max(0, model.modeCount - 1))
+        let miles = model.mildMiles.indices.contains(mode) ? model.mildMiles[mode] : 10
+        return ChosenRange(miles: min(Preferences.chosenMiles.upperBound, max(Preferences.chosenMiles.lowerBound, miles)), mode: mode)
+    }
     /// The mode numbers this board has, live or from its saved record, as in `Snapshot.modeValues`. Nil before either is known.
     var modeSlots: [Int]? {
         guard let count = board.byte(.modeCount) ?? baseline?.modeCount ?? prefs.shownModel?.modeCount else { return nil }
         return count == 2 ? [0, 2] : Array(0..<min(count, Snapshot.modes.count))
     }
 
-    /// Built from what the phone already knows. Reading it never contacts the board. The fit replays
-    /// every ride four times, so it is cached on its inputs and aged on the hour, not on every reading.
+    /// Built from what the phone already knows. Reading it never contacts the board. It carries this board's trip
+    /// checks as misses, the way Plan does, so Board, the widget, the Watch and Plan show one band for one board.
     var rangeModel: RangeModel {
+        var model = fittedRange
+        model.misses = tripChecks.map(\.miss)
+        return model
+    }
+
+    /// The fit replays every ride four times, so it is cached on its inputs and aged on the hour, not on every reading.
+    private var fittedRange: RangeModel {
         let count = board.byte(.modeCount) ?? baseline?.modeCount
         // Two modes are Beginner and Expert, numbers 0 and 2, so the model needs three slots.
         let modes = count.map { $0 == 2 ? 3 : $0 } ?? ownRides.compactMap(\.mode).max().map { $0 + 1 }
@@ -604,7 +722,7 @@ struct RangeInputs: Equatable {
     let capacity: UInt32?
     let model: BoardModel?
     let pack: Int?
-    let chosen: Double?
+    let chosen: ChosenRange?
     /// The model ages by the day, so the start of the hour is close enough and keeps readings from refitting it.
     let hour: Date
 

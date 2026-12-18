@@ -61,7 +61,7 @@ struct RideList: View {
                         }
                     }
                 }
-                if CalibrationAdvisor.suggestion(rides: p.rides, setup: p.setup, since: p.calibrationDismissed) != nil
+                if session.calibrationSuggestion != nil
                     || p.lastCalibrationChange != nil {
                     Section("Calibration") { CalibrationCard(session: session) }
                 }
@@ -124,8 +124,9 @@ struct RideDataFile: Transferable {
     }
 
     static func csv(_ rides: [Ride]) -> String {
-        (["date_utc,duration_s,miles,peak_mph,battery_start,battery_end,wheel_mm,pulley_teeth,interrupted"] + rides.map {
-            "\($0.start.ISO8601Format()),\(Int($0.duration)),\($0.miles),\($0.peak),\($0.initial),\($0.remaining),\($0.setup.diameter),\($0.setup.teeth),\($0.interrupted)"
+        (["date_utc,duration_s,miles,peak_mph,battery_start,battery_end,wheel_mm,pulley_teeth,modes,celsius,interrupted"] + rides.map {
+            "\($0.start.ISO8601Format()),\(Int($0.duration)),\($0.miles),\($0.peak),\($0.initial),\($0.remaining),\($0.setup.diameter),"
+                + "\($0.setup.teeth),\(RideExport.modes($0)),\($0.celsius.map { String($0) } ?? ""),\($0.interrupted)"
         }).joined(separator: "\n")
     }
 }

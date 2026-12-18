@@ -5,7 +5,7 @@ import WidgetKit
 extension WidgetMetric: AppEnum {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Reading"
     static let caseDisplayRepresentations: [WidgetMetric: DisplayRepresentation] = [
-        .range: "Range", .odometer: "Odometer", .mode: "Mode",
+        .range: "Range", .odometer: "Stock odometer", .mode: "Mode",
         .lights: "Lights", .lastRide: "Last ride", .setup: "Wheels"
     ]
 }
@@ -114,7 +114,7 @@ extension WidgetSnapshot {
         result.battery = .init(value: 82, date: read)
         result.charging = .init(value: false, date: read)
         result.range = .init(value: 4.7, date: read)
-        result.odometer = .init(value: 427.6, date: read)
+        result.odometer = .init(value: 369.9, date: read)
         result.mode = .init(value: "Pro", date: read)
         result.lights = .init(value: true, date: read)
         result.rides = [(0.2, 3.4, 48), (1, 2.1, 31), (2, 4.6, 63), (4, 1.2, 18), (5, 3.9, 55), (6, 2.8, 40), (8, 4.1, 58)].map {

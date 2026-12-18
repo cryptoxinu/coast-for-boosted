@@ -58,17 +58,27 @@ final class WatchTests: XCTestCase {
         XCTAssertNil(WatchCommandReply.decode(Data(repeating: 1, count: 2000)))
     }
 
+    /// Release20-Rides L6: a request the Watch couldn't send yet says it's waiting while it will still be retried, and
+    /// only says iPhone isn't reachable once it's too old to send.
+    func testAnUnsentCommandWaitsUntilItIsTooOld() {
+        let issued = Date(timeIntervalSince1970: 1_800_000_000)
+        let command = WatchCommand(kind: .startRide, issuedAt: issued)
+        XCTAssertEqual(command.unsent(at: issued + 5), .waiting)
+        XCTAssertEqual(command.unsent(at: issued + WatchCommand.maxAge - 1), .waiting)
+        XCTAssertEqual(command.unsent(at: issued + WatchCommand.maxAge), .refused("iPhone not reachable"))
+        XCTAssertEqual(WatchCommandReply.waiting.message, "Waiting for iPhone…")
+    }
+
     func testCommandPolicyNeverStartsWithoutAReadyBoard() {
         func decide(_ kind: WatchCommandKind, _ context: WatchRideContext) -> WatchCommandDecision {
             WatchCommandPolicy.decide(kind, context: context)
         }
         XCTAssertEqual(decide(.startRide, WatchRideContext()), .reply(.refused("Connect board on iPhone")))
-        XCTAssertEqual(decide(.startRide, WatchRideContext(reconnectable: true)), .connectAndStart)
         XCTAssertEqual(decide(.startRide, WatchRideContext(live: true)), .requestStart)
         XCTAssertEqual(decide(.startRide, WatchRideContext(live: true, recording: true)), .reply(.recording))
         XCTAssertEqual(decide(.startRide, WatchRideContext(live: true, busy: true)),
                        .reply(.refused("iPhone is busy. Try again.")))
-        XCTAssertEqual(decide(.startRide, WatchRideContext(busy: true, reconnectable: true)),
+        XCTAssertEqual(decide(.startRide, WatchRideContext(busy: true)),
                        .reply(.refused("iPhone is busy. Try again.")))
         XCTAssertEqual(decide(.endRide, WatchRideContext(live: true)), .reply(.idle))
         XCTAssertEqual(decide(.endRide, WatchRideContext(live: true, recording: true)), .requestFinish)
@@ -76,7 +86,7 @@ final class WatchTests: XCTestCase {
                        "A ride can be finished while the board link is down")
         XCTAssertEqual(decide(.endRide, WatchRideContext(live: true, recording: true, busy: true)), .reply(.finishing))
         for kind in [WatchCommandKind.startRide, .endRide] {
-            XCTAssertEqual(decide(kind, WatchRideContext(demo: true, live: true, recording: true, reconnectable: true)),
+            XCTAssertEqual(decide(kind, WatchRideContext(demo: true, live: true, recording: true)),
                            .reply(.refused("Demo mode on iPhone")))
         }
     }
@@ -440,20 +450,29 @@ extension WatchTests {
         return (BoardSession(defaults: store), { store.removePersistentDomain(forName: suite) })
     }
 
+    /// Release20-Rides L1: the answer a Watch start gets is the one the app gives, through the ride connection, not a
+    /// branch the app never reached.
+    @MainActor
+    func testAWatchStartWithNoLiveLinkGoesThroughTheRideConnection() throws {
+        let (session, cleanup) = try session()
+        defer { cleanup() }
+        let (other, cleanupOther) = try self.session()
+        defer { cleanupOther() }
+        let expected = try XCTUnwrap(other.startRideFromWatch(), "The app's own path answers")
+        XCTAssertEqual(session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)), expected)
+        XCTAssertEqual(WatchCommandPolicy.decide(.startRide, context: WatchRideContext()),
+                       .reply(.refused("Connect board on iPhone")), "No reconnect decision the app never takes")
+    }
+
     @MainActor
     func testWatchStartWhileDisconnectedNeverConnects() throws {
         let (session, cleanup) = try session()
         defer { cleanup() }
-        var connectRequests = 0
-        let reply = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) {
-            connectRequests += 1
-            return true
-        }
-        XCTAssertEqual(reply, .refused("Connect board on iPhone"))
-        XCTAssertEqual(connectRequests, 0, "No saved trusted board, so no reconnect is requested")
+        let reply = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now))
+        XCTAssertEqual(reply.outcome, .refused, "No saved trusted board: nothing to connect to")
         XCTAssertEqual(session.state, .offline)
         XCTAssertNil(session.active)
-        XCTAssertEqual(session.handleWatch(WatchCommand(kind: .endRide, issuedAt: .now)) { true }, .idle)
+        XCTAssertEqual(session.handleWatch(WatchCommand(kind: .endRide, issuedAt: .now)), .idle)
     }
 
     @MainActor
@@ -462,7 +481,7 @@ extension WatchTests {
         defer { cleanup() }
         session.preview()
         XCTAssertTrue(session.demo)
-        let reply = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) { true }
+        let reply = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now))
         XCTAssertEqual(reply, .refused("Demo mode on iPhone"))
         XCTAssertNil(session.active)
     }
@@ -477,7 +496,7 @@ extension WatchTests {
         let writable = session.writable
         // The simulated link has no odometer characteristic, so the fresh read the boundary needs
         // is unavailable and nothing starts.
-        let refused = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) { true }
+        let refused = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now))
         XCTAssertEqual(refused, .refused("Couldn’t start. Check iPhone."))
         XCTAssertNil(session.active)
         session.message = nil
@@ -485,10 +504,10 @@ extension WatchTests {
         session.beginRide()
         let ride = try XCTUnwrap(session.active)
         XCTAssertEqual(packets.last?.rideStart, ride.start)
-        XCTAssertEqual(session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) { true }, .recording)
+        XCTAssertEqual(session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)), .recording)
         XCTAssertEqual(session.active?.id, ride.id, "An existing ride is not restarted")
 
-        let end = session.handleWatch(WatchCommand(kind: .endRide, issuedAt: .now)) { true }
+        let end = session.handleWatch(WatchCommand(kind: .endRide, issuedAt: .now))
         XCTAssertEqual(end, .saved)
         XCTAssertNil(session.active)
         XCTAssertEqual(session.prefs.rides.first?.id, ride.id)
@@ -499,22 +518,78 @@ extension WatchTests {
 
     @MainActor
     func testWatchStartForSavedBoardAsksForReadOnlyRideConnection() throws {
-        let (session, cleanup) = try session()
-        defer { cleanup() }
-        session.simulateConnection(board: .demo, id: UUID())
-        session.autoConnect = true
-        XCTAssertTrue(session.autoConnect)
-        session.disconnect()
-        XCTAssertEqual(session.state, .offline)
-        var connectRequests = 0
-        let reply = session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) {
-            connectRequests += 1
-            return false
+        func offlineSavedBoard() throws -> (BoardSession, () -> Void) {
+            let (session, cleanup) = try self.session()
+            session.simulateConnection(board: .demo, id: UUID())
+            session.autoConnect = true
+            session.disconnect()
+            XCTAssertEqual(session.state, .offline)
+            return (session, cleanup)
         }
-        XCTAssertEqual(connectRequests, 1)
-        XCTAssertEqual(reply, .refused("Open Coast on iPhone to connect"))
-        XCTAssertEqual(session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)) { true }, .connecting)
-        XCTAssertEqual(session.state, .offline, "The closure owns any connection; the handler starts none")
+        let (session, cleanup) = try offlineSavedBoard()
+        defer { cleanup() }
+        let (other, cleanupOther) = try offlineSavedBoard()
+        defer { cleanupOther() }
+        let writable = session.writable
+        XCTAssertEqual(session.handleWatch(WatchCommand(kind: .startRide, issuedAt: .now)), other.startRideFromWatch(),
+                       "The ride connection the Dashboard uses")
+        XCTAssertEqual(session.writable, writable, "Read-only")
+        XCTAssertNil(session.active)
     }
 }
 #endif
+
+extension WatchTests {
+    // MARK: Trip workouts
+
+    func testTripWorkoutsAreOnByDefaultAndForOldSettings() throws {
+        XCTAssertTrue(WatchDashboard().tracksTrips)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(WatchDashboard())) as? [String: Any])
+        json["tripWorkouts"] = nil
+        let old = try JSONDecoder().decode(WatchDashboard.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertTrue(old.tracksTrips, "A dashboard saved before the setting reads On")
+        var off = WatchDashboard()
+        off.tracksTrips = false
+        XCTAssertFalse(try JSONDecoder().decode(WatchDashboard.self, from: JSONEncoder().encode(off)).tracksTrips)
+        off.tracksTrips = true
+        XCTAssertEqual(off, WatchDashboard(), "On is stored as nil, so a reset dashboard still equals the default")
+    }
+
+    private func nav(_ trip: UUID, _ sequence: Int64, ended: Bool = false, workout: Bool? = true, tap: WatchNav.Tap? = nil,
+                     at: Date = Date(timeIntervalSince1970: 1_800_000_000)) -> WatchNav {
+        var nav = WatchNav(trip: trip, sequence: sequence, sentAt: at, validUntil: at + 10, ended: ended, leg: .skate, title: "Skate",
+                           symbol: "arrow.up", text: ended ? "Trip ended" : "Go", progress: 0, tap: tap)
+        nav.workout = workout
+        return nav
+    }
+
+    /// The end's own tap plays once, as the last thing the wrist feels of the trip.
+    func testAnEndedTripTapsOnce() throws {
+        var inbox = WatchNavInbox()
+        let trip = UUID(), at = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertNil(inbox.receive(try nav(trip, 1).encoded(), now: at))
+        let end = nav(trip, 2, ended: true, tap: .init(id: "end", kind: .alert))
+        XCTAssertNotNil(inbox.receive(try end.encoded(), now: at))
+        XCTAssertNil(inbox.current)
+        XCTAssertNil(inbox.receive(try end.encoded(), now: at), "Once")
+        XCTAssertEqual(inbox.latest?.ended, true, "The controller still sees the end")
+    }
+
+    /// Resume reopens an ended trip under the same ID. Its newer packets are heard again, and its next end ends it;
+    /// a packet older than the end, still in transit, stays out.
+    func testAResumedTripIsHeardAgainAfterItsEnd() throws {
+        var inbox = WatchNavInbox()
+        let trip = UUID(), at = Date(timeIntervalSince1970: 1_800_000_000)
+        _ = inbox.receive(try nav(trip, 10, at: at).encoded(), now: at)
+        _ = inbox.receive(try nav(trip, 20, ended: true, tap: .init(id: "end", kind: .alert), at: at).encoded(), now: at)
+        XCTAssertNil(inbox.receive(try nav(trip, 15, at: at).encoded(), now: at))
+        XCTAssertNil(inbox.current, "An older packet can't bring it back")
+        _ = inbox.receive(try nav(trip, 30, at: at + 60).encoded(), now: at + 60)
+        XCTAssertEqual(inbox.current?.sequence, 30, "Resumed")
+        XCTAssertEqual(inbox.latest?.ended, false, "The workout link sees it again")
+        XCTAssertNotNil(inbox.receive(try nav(trip, 40, ended: true, tap: .init(id: "end", kind: .alert), at: at + 120).encoded(),
+                                    now: at + 120), "Its next end taps")
+        XCTAssertEqual(inbox.latest?.ended, true)
+    }
+
+}

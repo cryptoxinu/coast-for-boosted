@@ -237,7 +237,8 @@ struct GPSCheckPanel: View {
                    let cause = CalibrationAdvisor.likelyCause(ratio: check.ratio, setup: ride.setup) {
                     Text(cause).font(.caption.weight(.medium)).foregroundStyle(Color.ember)
                 }
-                if session.prefs.setup.sameParts(as: ride.setup) { CalibrationCard(session: session) }
+                // The card offers this board's calibration, so only its own rides show it.
+                if session.owns(ride), session.prefs.setup.sameParts(as: ride.setup) { CalibrationCard(session: session) }
             }
             .panel()
         }

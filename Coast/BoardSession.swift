@@ -1,4 +1,5 @@
 import CoreBluetooth
+import CoreLocation
 import Observation
 import OSLog
 import UIKit
@@ -15,6 +16,62 @@ struct Nearby: Identifiable {
     var systemConnected = false
 }
 
+/// Rain, snow or ice near a ride's start, for Board to show.
+struct RideWeatherNote: Equatable, Sendable {
+    let text: String
+    let symbol: String
+}
+
+/// What the start check found: the temperature the ride keeps, and a note when the weather needs one.
+struct RideStartWeather: Equatable, Sendable {
+    var celsius: Double?
+    var note: RideWeatherNote?
+}
+
+/// Board's note for the ride it was found for.
+struct StartNote: Equatable, Sendable {
+    let ride: UUID
+    let note: RideWeatherNote
+}
+
+/// Where a ride's weather comes from. Coast's is `StartWeather.Source`: Core Location's cached fix and the shared
+/// forecast. It never starts location services or asks for permission. Each call answers once, possibly later.
+@MainActor protocol RideWeatherSource {
+    /// The weather where the rider is as a ride starts. `fetch` allows one forecast request. `fix` is the ride's own
+    /// GPS fix; nil uses Core Location's cached one.
+    func start(at now: Date, fetch: Bool, from fix: CLLocation?, found: @escaping @MainActor (RideStartWeather?) -> Void)
+    /// The temperature during `start...end` from a forecast already fetched. Never fetches.
+    func temperature(from start: Date, to end: Date, at now: Date, found: @escaping @MainActor (Double?) -> Void)
+}
+
+extension RideWeatherSource {
+    /// The start lookup at Core Location's cached fix.
+    func start(at now: Date, fetch: Bool, found: @escaping @MainActor (RideStartWeather?) -> Void) {
+        start(at: now, fetch: fetch, from: nil, found: found)
+    }
+}
+
+/// One more start lookup from the ride's own GPS (Release 20 M5). Core Location's cached fix is often missing or
+/// older than 15 minutes when a ride starts, though ride GPS finds a precise one seconds later. When the start
+/// lookup gives no temperature, the ride's first fix within 2 minutes of the start and 100 m accuracy is used once.
+struct StartFixRetry {
+    static let window: TimeInterval = 120
+    static let worstAccuracy: CLLocationAccuracy = 100
+    let ride: UUID
+    let start: Date
+    /// The start lookup hasn't answered yet. A fix that arrives meanwhile waits for it.
+    var waiting = true
+    var fix: CLLocation?
+
+    /// The first fix good enough to say where the ride started.
+    func usable(_ fixes: [CLLocation]) -> CLLocation? {
+        fixes.first { fix in
+            (0...Self.worstAccuracy).contains(fix.horizontalAccuracy) && fix.timestamp >= start
+                && fix.timestamp.timeIntervalSince(start) <= Self.window
+        }
+    }
+}
+
 /// Owns the one board link. `ensureConnection()` is the only way to the saved board, and
 /// `closeLink()` the only way off it. Neither ever writes a setting or changes the rider's preference.
 @MainActor @Observable
@@ -22,7 +79,11 @@ final class BoardSession: NSObject {
     // MARK: Link state
 
     private(set) var phase = LinkPhase.idle {
-        didSet { syncClock() }
+        didSet {
+            syncClock()
+            // Entering or leaving the demo changes `recordKey`.
+            scopeCalibration()
+        }
     }
     var state: Link { phase.link }
     var stage: ConnectionStage { phase.stage }
@@ -31,7 +92,9 @@ final class BoardSession: NSObject {
     /// The technical reason for the last failure. Shown only in Advanced and the shared report.
     private(set) var failureDetail: String?
     private(set) var linkID = UUID()
-    private(set) var savedID: UUID?
+    private(set) var savedID: UUID? {
+        didSet { scopeCalibration() }
+    }
     /// A field that still hasn't arrived after Coast tried again on its own.
     private(set) var missingReading: Field?
     /// The rider tapped Unlock. True until the next link is verified or fails.
@@ -53,6 +116,8 @@ final class BoardSession: NSObject {
     private var ladder = RetryLadder()
     private var evidence = PairingEvidence()
     private var pairingFailures = 0
+    /// The board `pairingFailures` counts for. Another board's refusal starts its own count.
+    private var pairingTarget: UUID?
     private var background = false {
         didSet { syncClock() }
     }
@@ -121,11 +186,19 @@ final class BoardSession: NSObject {
     /// The charge that crossed the rider's reserve during this ride, for the banner while riding.
     private(set) var reserveWarning: Int?
     var prefs = Preferences() {
-        didSet { if state != .demo { save() } }
+        didSet { if state != .demo, !scoping { save() } }
     }
     let gps: RideGPS
     let routes: RouteRecorder
     @ObservationIgnored var onWatchPacket: ((WatchPacket) -> Void)?
+    /// Called with a board's record key when the rider forgets it, for what Plan learned about the board
+    /// (`forgetsPlanLearning(in:)`). It lives in Plan's files, which RadioReplay doesn't build.
+    @ObservationIgnored var onForget: ((String) -> Void)?
+    /// Looks up the weather when a ride starts and when a passive trip is saved. Nil looks up nothing.
+    @ObservationIgnored var weather: (any RideWeatherSource)?
+    /// The start check's note for the recording ride, for Board.
+    private(set) var startNote: StartNote?
+    @ObservationIgnored private var startFixRetry: StartFixRetry?
 
     // Background delegate callbacks may arrive without a SwiftUI render pass.
     private func publishReadings() {
@@ -163,12 +236,19 @@ final class BoardSession: NSObject {
     @ObservationIgnored private var retryTask: Task<Void, Never>?
     @ObservationIgnored private var rideRequestTask: Task<Void, Never>?
     @ObservationIgnored private var clockTask: Task<Void, Never>?
+    @ObservationIgnored private var tripKeepsRunning = false
     /// Tests drive `tick()` themselves.
     @ObservationIgnored var runsClock = true {
         didSet { syncClock() }
     }
     @ObservationIgnored private var backgroundTask = UIBackgroundTaskIdentifier.invalid
     @ObservationIgnored private var savedPrefs: Preferences?
+    /// False until `init` has read the saved garage. Before then `scopeCalibration()` must not touch `prefs`: a change
+    /// would save the empty defaults over the garage.
+    @ObservationIgnored private var garageOpened = false
+    /// Pointing the calibration at a board isn't saved by itself: it is set again at every launch, and a launch that
+    /// changes nothing must not write the garage, least of all one that couldn't be read.
+    @ObservationIgnored private var scoping = false
     @ObservationIgnored private var demoTick = 0
     @ObservationIgnored private var persisted = Date.distantPast
     @ObservationIgnored private var disconnecting = false
@@ -188,7 +268,9 @@ final class BoardSession: NSObject {
         gps.isForeground = { [weak self] in self?.background == false }
         gps.onUpdate = { [weak self] in
             guard let self, self.active != nil else { return }
-            self.routes.ingest(self.gps.takeFixes(), board: self.board, setup: self.prefs.setup, at: self.clock())
+            let fixes = self.gps.takeFixes()
+            self.noteStartFix(fixes)
+            self.routes.ingest(fixes, board: self.board, setup: self.prefs.setup, at: self.clock())
             self.publishReadings()
         }
         savedID = defaults.string(forKey: "paired").flatMap(UUID.init(uuidString:))
@@ -200,21 +282,14 @@ final class BoardSession: NSObject {
         lastReading = defaults.data(forKey: "lastReading")
             .flatMap { try? JSONDecoder().decode(LastReading.self, from: $0) }
             .flatMap { $0.board == savedID && (0...100).contains($0.battery) ? $0 : nil }
+        var opened = false
         if let data = defaults.data(forKey: "garage") {
             do {
-                var restored = try JSONDecoder().decode(Preferences.self, from: data)
-                // Saved by earlier versions, the model lived only in the board's record.
-                if restored.board == nil { restored.board = restored.recordedModel(for: savedID?.uuidString) }
-                if restored.wheel != nil, let model = restored.board, model != .miniX {
-                    // Old setups first read as a Mini X. Read them again as the rider's own board.
-                    let decoder = JSONDecoder()
-                    decoder.userInfo[.legacyModel] = model
-                    restored = try decoder.decode(Preferences.self, from: data)
-                    restored.board = model
-                }
-                restored.migrateSetup(model: restored.board ?? .miniX)
+                var restored = try decodeGarage(data)
+                if !restored.valid { restored.clampChosenRanges() }
                 guard restored.valid else { throw CocoaError(.fileReadCorruptFile) }
                 prefs = restored
+                opened = true
             }
             catch {
                 logger.error("Could not decode saved rides: \(error.localizedDescription)")
@@ -222,6 +297,12 @@ final class BoardSession: NSObject {
                 message = SessionAlert(title: "Couldn’t open saved rides", text: "The original data was kept for recovery.")
             }
         }
+        expireRecoveredBackup()
+        recoverGarageBackup(replacing: !opened)
+        garageOpened = true
+        scopeCalibration()
+        // A ride killed mid-recording left a journal of checkpoints. Its route and log are rebuilt before anything shows.
+        routes.recoverInterrupted()
         if let data = defaults.data(forKey: "inProgress") {
             do {
                 let decoder = JSONDecoder()
@@ -242,6 +323,62 @@ final class BoardSession: NSObject {
                 message = SessionAlert(title: "Couldn’t restore the last ride", text: "Its saved copy couldn’t be read.")
             }
         }
+    }
+
+    private func decodeGarage(_ data: Data) throws -> Preferences {
+        var restored = try JSONDecoder().decode(Preferences.self, from: data)
+        // Saved by earlier versions, the model lived only in the board's record.
+        if restored.board == nil { restored.board = restored.recordedModel(for: savedID?.uuidString) }
+        if restored.wheel != nil, let model = restored.board, model != .miniX {
+            // Old setups first read as a Mini X. Read them again as the rider's own board.
+            let decoder = JSONDecoder()
+            decoder.userInfo[.legacyModel] = model
+            restored = try decoder.decode(Preferences.self, from: data)
+            restored.board = model
+        }
+        restored.migrateSetup(model: restored.board ?? .miniX)
+        return restored
+    }
+
+    /// Once: a garage set aside because a hand-set range was outside the stepper opens again. With no garage of its
+    /// own, the session takes it whole. Otherwise only its rides come back, beside those saved since, because the rider
+    /// may have changed settings in between. The data moves to `garageBackupRecovered`, so this runs once.
+    private func recoverGarageBackup(replacing: Bool) {
+        guard let data = defaults.data(forKey: "garageBackup"),
+              var backup = try? decodeGarage(data) else { return }
+        backup.clampChosenRanges()
+        guard backup.valid else { return }
+        if replacing {
+            prefs = backup
+        } else {
+            let known = Set(prefs.rides.map(\.id))
+            prefs.rides = (prefs.rides + backup.rides.filter { !known.contains($0.id) }).sorted { $0.start > $1.start }
+        }
+        // Moved only once the merged garage is saved, so a failed save tries again on the next launch.
+        guard save() else { return }
+        defaults.set(data, forKey: "garageBackupRecovered")
+        defaults.set(clock(), forKey: Self.recoveredAtKey)
+        defaults.removeObject(forKey: "garageBackup")
+    }
+
+    /// The restored garage's original stays this long after the merge was saved, in case it needs undoing. It holds
+    /// trip destinations, lives in backed-up defaults and outlives deleted rides, so it isn't kept for ever.
+    static let recoveredBackupGrace: TimeInterval = 30 * 86400
+    private static let recoveredAtKey = "garageBackupRecoveredAt"
+
+    private func expireRecoveredBackup() {
+        guard defaults.data(forKey: "garageBackupRecovered") != nil else {
+            defaults.removeObject(forKey: Self.recoveredAtKey)
+            return
+        }
+        guard let since = defaults.object(forKey: Self.recoveredAtKey) as? Date else {
+            // Restored by build 19, which kept no date. Its grace starts now.
+            defaults.set(clock(), forKey: Self.recoveredAtKey)
+            return
+        }
+        guard clock().timeIntervalSince(since) > Self.recoveredBackupGrace else { return }
+        defaults.removeObject(forKey: "garageBackupRecovered")
+        defaults.removeObject(forKey: Self.recoveredAtKey)
     }
 
     // MARK: Who needs the link
@@ -267,8 +404,6 @@ final class BoardSession: NSObject {
         }
     }
 
-    func needsPairing(_ id: UUID) -> Bool { hold == .pairing && id == savedID }
-
     private var rideNeedsLink: Bool { active != nil || rideRequest != nil }
     private var mayHoldLink: Bool { !background || rideNeedsLink }
     /// Reads wait while iOS covers the app, for example with its pairing sheet.
@@ -276,8 +411,12 @@ final class BoardSession: NSObject {
 
     var needsClock: Bool {
         if demo { return active != nil && !background }
-        return rideNeedsLink || (state != .offline && !background && !inactive)
+        return rideNeedsLink || readingBack || (state != .offline && !background && !inactive)
     }
+
+    /// A change was sent and only its read-back remains. Nothing more is ever written, so the read-back may finish
+    /// while Control Center, Notification Center, a call banner or Siri covers Coast. Never in the background.
+    private var readingBack: Bool { command?.sent == true && !background }
 
     /// Scanning for the saved identifier because iOS no longer knows the board.
     var lookingUpSavedBoard: Bool { state == .scanning && lookup }
@@ -592,7 +731,8 @@ final class BoardSession: NSObject {
         guard !demo else { return }
         inactiveSince = clock()
         commitPassive()
-        if command != nil { stopCommand() }
+        // A tap not yet sent stops with "No change sent". A sent one keeps its read-back (see `readingBack`).
+        if let command, !command.sent { stopCommand() }
         if boundary?.purpose == .restartTrip { boundary = nil }
         if rideRequest == nil { dropStartBoundary(watch: "No ride. Keep Coast open to start") }
         guard state == .live, active == nil, rideRequest == nil else { return }
@@ -610,6 +750,8 @@ final class BoardSession: NSObject {
         let now = now ?? clock()
         rememberReading()
         resignedActive()
+        // A read-back can't finish in the background: the change is unconfirmed, as before build 20.
+        if command != nil { stopCommand() }
         background = true
         // Unlock happens on a later visible link. The dashboard must not wait for it in the background.
         unlocking = false
@@ -683,7 +825,12 @@ final class BoardSession: NSObject {
     var connected: Bool { state == .live || demo }
     var limited: Bool { state == .live && !board.hasLiveCharge(at: clock()) }
     var source: String { demo ? "demo" : (savedID?.uuidString ?? "unknown") + "/" + board.trainingPackID }
-    private var recordKey: String? { demo ? "demo" : savedID?.uuidString }
+    /// The board this phone keeps records, rides and calibration under: the saved board, or the demo.
+    var recordKey: String? { demo ? "demo" : savedID?.uuidString }
+    /// The key Plan keeps this board's trip checks under. The demo has none.
+    var checkBoard: String? { demo ? nil : savedID?.uuidString }
+    /// This board's battery checks from finished planned trips, oldest first, as Plan reads them.
+    var tripChecks: [TripCheck] { TripCheckStore.checks(for: checkBoard, in: defaults) }
     var identityReady: Bool {
         demo || (state == .live && !identityDiscoveryFailed && discoveryPending.isEmpty && board.identityReady(access: access))
     }
@@ -791,16 +938,19 @@ final class BoardSession: NSObject {
         return Ride.rangeTrend(prefs.rides, source: source, setup: prefs.setup, mode: mode)
     }
 
-    private func save() {
+    @discardableResult
+    private func save() -> Bool {
         do {
             defaults.set(try JSONEncoder().encode(prefs), forKey: "garage")
             if archivePending {
                 defaults.removeObject(forKey: "inProgress")
                 archivePending = false
             }
+            return true
         } catch {
             logger.error("Ride storage failed: \(error.localizedDescription)")
             message = SessionAlert(title: "Changes not saved", text: "Couldn’t save your changes on this iPhone.")
+            return false
         }
     }
 
@@ -818,7 +968,7 @@ final class BoardSession: NSObject {
     @discardableResult
     private func saveMileage(restart: Bool = false, force: Bool = false) -> Bool {
         guard var reading = currentMileage, let key = recordKey else { return true }
-        if restart { reading.restartTrip() }
+        if restart { reading.restartTrip(setup: prefs.setup) } else { reading.adopt(prefs.setup) }
         guard mileageCursor.accept(reading, saved: lastMileage) else {
             board.ingest(.odometer, [], at: clock())
             access[.odometer]?.invalid = true
@@ -827,7 +977,7 @@ final class BoardSession: NSObject {
             return false
         }
         if !restart, !force, let lastMileage, lastMileage.discontinuity == reading.discontinuity,
-           reading.date.timeIntervalSince(lastMileage.date) < 60 { return true }
+           lastMileage.originSetup == reading.originSetup, reading.date.timeIntervalSince(lastMileage.date) < 60 { return true }
         var stored = prefs.mileage ?? [:]
         stored[key] = reading
         prefs.mileage = stored
@@ -918,6 +1068,9 @@ final class BoardSession: NSObject {
         }
         watchStart = false
         active = ride
+        startNote = nil
+        startFixRetry = !demo && prefs.useGPS ? StartFixRetry(ride: ride.id, start: ride.start) : nil
+        checkStartWeather(ride.id, at: now)
         // After `active`, so a background start also hands back its background task.
         if rideRequest != nil { endRideRequest() }
         rideGap = nil
@@ -997,12 +1150,79 @@ final class BoardSession: NSObject {
         return sample
     }
 
+    /// Every start path ends in `beginRide`: Board's button, the Watch, Plan and a background ride request. One
+    /// lookup per ride. The demo never goes online. Plan may also give its planned temperature; the first one stays.
+    private func checkStartWeather(_ ride: UUID, at now: Date, from fix: CLLocation? = nil) {
+        weather?.start(at: now, fetch: !demo, from: fix) { [weak self] found in
+            self?.startWeatherFound(found, ride: ride)
+            if fix == nil { self?.startLookupAnswered(ride: ride) }
+        }
+    }
+
+    /// After the start lookup: a ride still without a temperature uses its own first GPS fix, at once if it came already.
+    private func startLookupAnswered(ride: UUID) {
+        guard var retry = startFixRetry, retry.ride == ride, retry.waiting else { return }
+        guard active?.id == ride, active?.celsius == nil else { startFixRetry = nil; return }
+        guard let fix = retry.fix else {
+            retry.waiting = false
+            startFixRetry = retry
+            return
+        }
+        startFixRetry = nil
+        checkStartWeather(ride, at: clock(), from: fix)
+    }
+
+    /// Ride GPS fixes, for a start that found no temperature. Used once, then forgotten.
+    private func noteStartFix(_ fixes: [CLLocation]) {
+        guard var retry = startFixRetry, retry.fix == nil else { return }
+        guard let active, active.id == retry.ride, active.celsius == nil,
+              clock().timeIntervalSince(retry.start) <= StartFixRetry.window + 60 else { startFixRetry = nil; return }
+        guard let fix = retry.usable(fixes) else { return }
+        guard retry.waiting else {
+            startFixRetry = nil
+            checkStartWeather(retry.ride, at: clock(), from: fix)
+            return
+        }
+        retry.fix = fix
+        startFixRetry = retry
+    }
+
+    /// Kept only while that ride is still the one recording.
+    func startWeatherFound(_ found: RideStartWeather?, ride: UUID) {
+        guard let found, active?.id == ride else { return }
+        if let celsius = found.celsius { noteTemperature(celsius, ride: ride) }
+        if let note = found.note { startNote = StartNote(ride: ride, note: note) }
+    }
+
+    /// A passive trip gets the temperature of a forecast Coast already has. It never causes a request.
+    func checkTripWeather(_ trip: CalibrationTrip) {
+        weather?.temperature(from: trip.start, to: trip.end, at: clock()) { [weak self] celsius in
+            if let celsius { self?.noteTemperature(celsius, trip: trip) }
+        }
+    }
+
+    /// Only the trip as it was saved, and only once.
+    func noteTemperature(_ celsius: Double, trip: CalibrationTrip) {
+        guard !demo, trip.celsius == nil, Ride.temperatures.contains(celsius), var store = prefs.calibration,
+              let index = store.trips.firstIndex(of: trip) else { return }
+        store.trips[index].celsius = celsius
+        prefs.calibration = store
+    }
+
+    /// The weather the recording ride started in, from a forecast. Only the ride it was looked up for, and only once.
+    func noteTemperature(_ celsius: Double, ride: UUID) {
+        guard active?.id == ride, active?.celsius == nil, Ride.temperatures.contains(celsius) else { return }
+        active?.celsius = celsius
+        checkpoint()
+    }
+
     /// `rejected` means the current readings failed a check, such as another pack, charging or a
     /// lower odometer. The ride then keeps its last accepted ticks, charge, peak and end.
     func endRide(interrupted: Bool = false, rejected: Bool = false) {
         guard var ride = active else { return }
         let now = clock()
         boundary = nil
+        startFixRetry = nil
         if !demo && (!board.fresh(.battery, at: now, seconds: 35) || !board.fresh(.charging, at: now, seconds: 25) ||
                      !board.fresh(.odometer, at: now, seconds: 10) || source != ride.source) {
             ride.clean = false
@@ -1039,7 +1259,9 @@ final class BoardSession: NSObject {
         failure = nil
         savedPrefs = prefs
         phase = .demo
-        prefs = Preferences(dashboard: prefs.dashboard, board: model)
+        // The Watch settings stay the rider's: Demo mustn't turn trip workouts back on.
+        prefs = Preferences(watchDashboard: prefs.watchDashboard, dashboard: prefs.dashboard, board: model)
+        scopeCalibration()
         board = .demo
         board.ingest(.model, [UInt8(model.rawValue)])
         board.ingest(.modeCount, [UInt8(model.modeCount)])
@@ -1346,6 +1568,8 @@ final class BoardSession: NSObject {
         failureDetail = step.compactMap { $0 }.joined(separator: " · ")
         if pairingLost {
             evidence.reset()
+            if pairingTarget != target { pairingFailures = 0 }
+            pairingTarget = target
             pairingFailures += 1
             forgetDeviceFirst = pairingFailures > 1
             failure = .pairing
@@ -1381,6 +1605,20 @@ final class BoardSession: NSObject {
         }
     }
 
+    /// Points the garage's calibration at this board (`recordKey`), first giving each board this phone remembers its own
+    /// copy of a calibration saved before F6, which is saved. Every reader of `prefs.setup` (speed, distance, range,
+    /// Plan, rides, the widget and the Watch) then uses this board's. Display math only: it never writes to a board.
+    private func scopeCalibration() {
+        guard garageOpened else { return }
+        if prefs.needsTuningScope {
+            prefs.scopeTuning(to: prefs.rememberedBoards.union(savedID.map { [$0.uuidString] } ?? []))
+        }
+        guard prefs.tuningBoard != recordKey else { return }
+        scoping = true
+        defer { scoping = false }
+        prefs.tuningBoard = recordKey
+    }
+
     /// The rider's Disconnect, the end of the demo, or Forget board.
     func disconnect(forget: Bool = false) {
         guard !disconnecting else { return }
@@ -1407,7 +1645,13 @@ final class BoardSession: NSObject {
         if forget {
             if let key = savedID?.uuidString {
                 prefs.controllerRecords[key] = nil
-                prefs.calibration?.chains[key] = nil
+                // Everything passive calibration learned from this board.
+                prefs.calibration?.forget(board: key)
+                prefs.calibrationDismissals?[key] = nil
+                prefs.forgetTuning(key)
+                // Board reads the band from these checks, so they go even where Plan isn't running.
+                TripCheckStore.forget(key, in: defaults)
+                onForget?(key)
                 forgetLightConfirmation(key)
             }
             savedID = nil
@@ -1471,7 +1715,7 @@ final class BoardSession: NSObject {
             cancelRideRequest("Couldn’t reach your board. No ride started.", watch: "No ride. Board didn’t answer")
         }
         if let boundary, boundary.deadline <= now { failBoundary() }
-        guard mayRead else { return }
+        guard mayRead || readingBack else { return }
         if let command, command.deadline <= now {
             stopCommand(ControlRefusal(command.field, notice: "The board didn’t answer in time. Try again.", detail: "no reply within the deadline"))
             return
@@ -1481,6 +1725,7 @@ final class BoardSession: NSObject {
             command?.work = .beams(transaction)
             advanceLights(transaction)
         }
+        guard mayRead else { return }
         switch phase {
         case .idle where rideNeedsLink: ensureConnection()
         case .waiting(let retryAt) where retryAt.map({ $0 <= now }) ?? true: ensureConnection()
@@ -1677,6 +1922,7 @@ final class BoardSession: NSObject {
         guard state == .live else { return unlocking ? .checking : .offline }
         if boardChanged { return .changed }
         if let count = board.byte(.modeCount), count < 3 { return .modes(count) }
+        if let count = board.modeOutsideCount { return .modeOutside(count) }
         if board.values[.firmware] != nil, !board.knownBeamsFirmware { return .firmware(board.display(.firmware)) }
         if inactive || background { return .checking }
         if missingReading != nil { return .missing }
@@ -1861,9 +2107,17 @@ final class BoardSession: NSObject {
 
     private func commandDevice() -> CBPeripheral? {
         let now = clock()
-        guard let command, command.link == linkID, command.deadline > now, controlsAllowed(at: now), radioReady,
+        guard let command, command.link == linkID, command.deadline > now,
+              readingBack ? readBackAllowed : controlsAllowed(at: now) && radioReady,
               let peripheral, peripheral.state == .connected, peripheral.identifier == savedID else { return nil }
         return peripheral
+    }
+
+    /// `controlsAllowed` and `radioReady` for a sent change's read-back: everything but the foreground, since
+    /// covering Coast for a moment doesn't change the board. Nothing is written after the send.
+    private var readBackAllowed: Bool {
+        state == .live && trust.settingsAllowed && hold == .none && missingReading == nil && !background &&
+            !rideNeedsLink && !awaitingMileage && manager?.state == .poweredOn
     }
 
     private func advanceLights(_ current: BeamsTransaction) {
@@ -2246,12 +2500,20 @@ extension BoardSession: @preconcurrency CBPeripheralDelegate {
         if background, active != nil { pollInBackground(at: now) }
     }
 
+    /// A followed trip's background location keeps Coast running. When it stops during a background ride, the read
+    /// chain starts again at once, so a read is in flight before iOS suspends Coast (Release20-Bluetooth L4).
+    func tripLocation(running: Bool) {
+        tripKeepsRunning = running
+        if !running, background, active != nil { pollInBackground(at: clock()) }
+    }
+
     /// iOS wakes a suspended app only for Bluetooth events, so without notifications a background
     /// ride keeps one read in flight. Battery and charging come round less often than speed and odometer.
-    /// While GPS keeps Coast running, the clock polls on schedule and no extra reads are needed.
+    /// While GPS or a followed trip's location keeps Coast running, the clock polls on schedule and no extra
+    /// reads are needed.
     private func pollInBackground(at now: Date) {
         poll(at: now)
-        guard !gps.keepsAppRunning, reads.pending.isEmpty, let peripheral, peripheral.state == .connected,
+        guard !gps.keepsAppRunning, !tripKeepsRunning, reads.pending.isEmpty, let peripheral, peripheral.state == .connected,
               pending == nil, !chars.values.contains(where: \.isNotifying) else { return }
         let readable = [Field.speed, .odometer, .battery, .charging].filter { field in
             guard let c = chars[field] else { return false }

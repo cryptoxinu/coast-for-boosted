@@ -8,6 +8,7 @@ enum WatchMetric: String, Codable, CaseIterable, Sendable {
         case .speed: "Board speed"
         case .ride: "This ride"
         case .range: "Est. range"
+        case .odometer: "Stock odometer"
         default: rawValue.capitalized
         }
     }
@@ -57,7 +58,7 @@ enum WatchComplicationFocus: String, Codable, CaseIterable, Sendable {
         switch self {
         case .battery: "Battery"
         case .range: "Est. range"
-        case .odometer: "Odometer"
+        case .odometer: "Stock odometer"
         }
     }
 }
@@ -92,6 +93,8 @@ struct WatchDashboard: Codable, Equatable, Sendable {
     var healthSaving: Bool?
     var heartRateShown: Bool?
     var complicationFocus: WatchComplicationFocus?
+    /// Added in build 20. Nil is On, so dashboards saved before it decode as On.
+    var tripWorkouts: Bool?
 
     static let defaultPages: [WatchPage] = [.ride, .board, .gps, .dashboard]
 
@@ -126,6 +129,12 @@ struct WatchDashboard: Codable, Equatable, Sendable {
         set { heartRateShown = newValue ? nil : false }
     }
 
+    /// "Track trips as Watch workouts". On by default.
+    var tracksTrips: Bool {
+        get { tripWorkouts ?? true }
+        set { tripWorkouts = newValue ? nil : false }
+    }
+
     var complication: WatchComplicationFocus {
         get { complicationFocus ?? .battery }
         set { complicationFocus = newValue == .battery ? nil : newValue }
@@ -151,6 +160,7 @@ struct WatchDashboard: Codable, Equatable, Sendable {
         try container.encodeIfPresent(healthSaving, forKey: .healthSaving)
         try container.encodeIfPresent(heartRateShown, forKey: .heartRateShown)
         try container.encodeIfPresent(complicationFocus, forKey: .complicationFocus)
+        try container.encodeIfPresent(tripWorkouts, forKey: .tripWorkouts)
     }
 
     static func normalized(_ order: [WatchPage]?) -> [WatchPage] {
@@ -303,7 +313,7 @@ extension BoardSession {
             add(.mode, board.modeName ?? "—", "", [.mode, .modeCount], limits[.mode] ?? 35)
             let mileage = currentMileage
             add(.odometer, prefs.number(mileage?.total), prefs.unit, [.odometer], odometer)
-            add(.trip, prefs.number(mileage?.trip), prefs.unit, [.odometer], odometer)
+            add(.trip, prefs.number(mileage?.shownTrip(on: prefs.setup)?.miles), prefs.unit, [.odometer], odometer)
             add(.ride, prefs.number(active?.miles), prefs.unit, [.odometer], odometer)
             // Complications show range whatever the dashboard layout is.
             add(.range, prefs.number(rangeEstimate?.miles), prefs.unit, [.battery, .mode, .modeCount], limits[.battery] ?? 35)

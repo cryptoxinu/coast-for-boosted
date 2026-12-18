@@ -197,14 +197,15 @@ final class RoadQualityTests: XCTestCase {
     func testTripWarningForRainSnowAndIce() throws {
         let trip = now.addingTimeInterval(1800)
         let rain = try XCTUnwrap(RideWeather.assess(hours { if $0 == 0 { $1.chance = 0.7 } }, from: now, to: trip))
-        XCTAssertEqual(rain.warning(at: now), "Rain likely now. Wet roads are slippery on a board. Consider transit.")
+        XCTAssertEqual(rain.warning(at: now), "Rain now.")
         let soon = try XCTUnwrap(RideWeather.assess(hours { if $0 == 1 { $1.chance = 0.7 } }, from: now, to: now.addingTimeInterval(7200)))
         let warning = try XCTUnwrap(soon.warning(at: now))
-        XCTAssertTrue(warning.hasPrefix("Rain likely at "), warning)
+        XCTAssertTrue(warning.hasPrefix("Rain from "), warning)
+        XCTAssertFalse(warning.contains(":"), "On the hour: \(warning)")
         let snow = try XCTUnwrap(RideWeather.assess(hours { if $0 == 0 { $1.chance = 0.6; $1.snow = true; $1.celsius = 2 } }, from: now, to: trip))
-        XCTAssertTrue(snow.warning(at: now)?.hasPrefix("Snow likely now.") == true)
+        XCTAssertEqual(snow.warning(at: now), "Snow now.")
         let ice = try XCTUnwrap(RideWeather.assess(hours { $1.celsius = -2; if $0 == -3 { $1.millimeters = 1 } }, from: now, to: trip))
-        XCTAssertEqual(ice.warning(at: now), "Streets may be icy. Don’t skate. Take transit.")
+        XCTAssertEqual(ice.warning(at: now), "Icy streets.")
         XCTAssertNil(RideWeather.assess(hours { _, _ in }, from: now, to: trip)?.warning(at: now))
         let wet = try XCTUnwrap(RideWeather.assess(hours { if $0 == -2 { $1.millimeters = 2 } }, from: now, to: trip))
         XCTAssertEqual(wet.road, .wet)
@@ -237,7 +238,7 @@ final class RoadQualityTests: XCTestCase {
         XCTAssertNil(empty, "Nothing fetched yet, and fetching isn't allowed")
         _ = try await forecast.hours(at: a, around: now)
         let note = await StartWeather.check(fetch: false, forecast: forecast, at: now.addingTimeInterval(600), fix: here)
-        XCTAssertEqual(note?.text, "Rain likely within the hour.")
+        XCTAssertEqual(note.flatMap(StartWeather.note)?.text, "Rain likely within the hour.")
         let stale = await forecast.recent(at: now.addingTimeInterval(3700))
         XCTAssertNil(stale, "An hour-old forecast isn't reused")
         let near = await forecast.recent(at: now, near: Spot(lat: 40.71, lon: -74))
@@ -261,7 +262,7 @@ final class RoadQualityTests: XCTestCase {
         XCTAssertNil(StartWeather.spot(TripFix(spot: a, accuracy: -1, time: later), at: later), "Invalid fix")
         XCTAssertEqual(StartWeather.spot(TripFix(spot: a, accuracy: 50, time: later.addingTimeInterval(-14 * 60)), at: later), a)
         let fresh = await StartWeather.check(fetch: false, forecast: forecast, at: later, fix: TripFix(spot: a, accuracy: 20, time: later))
-        XCTAssertEqual(fresh?.text, "Rain likely within the hour.")
+        XCTAssertEqual(fresh.flatMap(StartWeather.note)?.text, "Rain likely within the hour.")
         let away = await StartWeather.check(fetch: false, forecast: forecast, at: later,
                                             fix: TripFix(spot: Spot(lat: 40.80, lon: -73.95), accuracy: 20, time: later))
         XCTAssertNil(away, "Far from Plan's forecast, and fetching isn't allowed")
@@ -317,9 +318,11 @@ final class RoadQualityTests: XCTestCase {
         XCTAssertEqual(skate("full", [(2, RouteQuality(greenway: 1))]).road?.coverage, 1)
     }
 
-    // MARK: Weather window (M8)
+    // MARK: Weather window (M8, then per option)
 
-    func testWeatherCoversTheLongestTimedTrip() throws {
+    /// M8 judged every option over the longest trip, so a 65-minute bus ending in snow ruled out a dry ten-minute
+    /// skate. Each option now meets only its own weather; the plan-wide outlook stays for context.
+    func testEachOptionMeetsItsOwnWeather() throws {
         // Dry now; from the next hour, freezing snow.
         let weather = hours { offset, hour in
             if offset >= 1 { hour.celsius = -1; hour.chance = 0.8; hour.snow = true } else if offset == 0 { hour.celsius = 5 }
@@ -340,9 +343,84 @@ final class RoadQualityTests: XCTestCase {
         XCTAssertEqual(plan([skateOnly]).context.weather?.road, .dry, "A ten-minute skate ends before the snow")
         let both = plan([skateOnly, transit])
         XCTAssertGreaterThan(transit.minutes, 60)
-        XCTAssertEqual(both.context.weather?.road, .ice, "The bus trip ends in freezing snow")
-        XCTAssertEqual(both.best, "bus", "So skating is ruled out")
-        XCTAssertEqual(both.context.weather?.warning(at: now), "Streets may be icy. Don’t skate. Take transit.")
+        XCTAssertEqual(both.context.weather?.road, .ice, "The plan's outlook still covers the longest trip")
+        let skate = try XCTUnwrap(both.options.first { $0.id == "skate" }), bus = try XCTUnwrap(both.options.first { $0.id == "bus" })
+        XCTAssertEqual(both.context(for: skate).weather?.road, .dry)
+        XCTAssertEqual(both.context(for: bus).weather?.road, .ice, "The bus trip ends in freezing snow")
+        XCTAssertEqual(both.best, "skate", "A dry skate isn't ruled out by snow it never meets")
+        XCTAssertNil(both.banner(for: skate))
+    }
+
+    /// Rain at 00:30 isn't "later today" at 22:00, also on the night the clocks go back.
+    func testLaterTodayEndsAtMidnightInNewYork() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        for day in [DateComponents(year: 2026, month: 12, day: 16), DateComponents(year: 2026, month: 10, day: 31)] {
+            var at = day
+            at.hour = 22
+            let ten = try XCTUnwrap(calendar.date(from: at))
+            func rainy(_ offsets: Set<Int>) -> [WeatherHour] {
+                (-2...6).map { WeatherHour(date: ten.addingTimeInterval(Double($0) * 3600), chance: offsets.contains($0) ? 0.7 : 0, celsius: 8) }
+            }
+            let end = ten.addingTimeInterval(600)
+            XCTAssertNil(RideWeather.assess(rainy([2]), from: ten, to: end)?.later, "00:00 to 01:00 is tomorrow")
+            XCTAssertEqual(RideWeather.assess(rainy([1]), from: ten, to: end)?.later, ten.addingTimeInterval(3600), "23:00 is today")
+            // A trip that crosses midnight meets the rain after it.
+            let late = ten.addingTimeInterval(7000)
+            XCTAssertEqual(RideWeather.assess(rainy([2]), from: late, to: late.addingTimeInterval(1800))?.road, .rain(ten.addingTimeInterval(7200)))
+        }
+    }
+
+    /// S10 across a daylight-saving change. New York's day is 23 hours on 8 March 2026 and 25 hours on 1 November 2026,
+    /// so "later today" must end at the local midnight, not 24 hours after the day began. Forecast hours are absolute,
+    /// so a ride through the repeated or skipped hour still meets the rain that falls during it.
+    func testLaterTodayAndRainDuringTheRideAcrossADaylightSavingChange() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        func local(_ month: Int, _ day: Int, _ hour: Int, _ minute: Int = 0) throws -> Date {
+            try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour, minute: minute)))
+        }
+        func forecast(around start: Date, rain: Set<Int>) -> [WeatherHour] {
+            let top = calendar.dateInterval(of: .hour, for: start)!.start
+            return (-2...4).map { WeatherHour(date: top.addingTimeInterval(Double($0) * 3600), chance: rain.contains($0) ? 0.8 : 0, celsius: 8) }
+        }
+        for (month, day, hours) in [(3, 8, 23.0), (11, 1, 25.0)] {
+            let start = try local(month, day, 21, 10), end = start.addingTimeInterval(1200)
+            let midnight = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: start)))
+            XCTAssertEqual(midnight.timeIntervalSince(calendar.startOfDay(for: start)), hours * 3600, "\(month)/\(day)")
+            // The forecast hour starting at 23:00 is today, the one at 00:00 is tomorrow.
+            let eleven = try local(month, day, 23)
+            XCTAssertEqual(midnight.timeIntervalSince(eleven), 3600)
+            XCTAssertEqual(RideWeather.assess(forecast(around: start, rain: [2]), from: start, to: end)?.later, eleven,
+                           "\(month)/\(day): rain at 23:00 is later today")
+            XCTAssertNil(RideWeather.assess(forecast(around: start, rain: [3]), from: start, to: end)?.later,
+                         "\(month)/\(day): rain at midnight is tomorrow")
+        }
+        // 1 November: 01:40 EDT, then the clocks go back. Forty minutes later it is 01:20 EST, in the hour that repeats.
+        let repeated = try XCTUnwrap(calendar.date(from: DateComponents(timeZone: TimeZone(identifier: "America/New_York"), year: 2026,
+                                                                         month: 11, day: 1, hour: 1, minute: 40)))
+        XCTAssertTrue(calendar.timeZone.isDaylightSavingTime(for: repeated))
+        let rainAt = repeated.addingTimeInterval(20 * 60)  // 01:00 EST
+        let hours = forecast(around: repeated, rain: [1])
+        XCTAssertEqual(hours.first { $0.rainLikely }?.date, rainAt)
+        XCTAssertEqual(RideWeather.assess(hours, from: repeated, to: repeated.addingTimeInterval(40 * 60))?.road, .rain(rainAt))
+        XCTAssertEqual(RideWeather.assess(hours, from: repeated, to: repeated.addingTimeInterval(15 * 60))?.road, .dry,
+                       "A ride that ends before 01:00 EST stays dry")
+        // 8 March: 01:50 EST, then 03:00 EDT. The rain from the next hour meets a 20-minute ride.
+        let skipped = try local(3, 8, 1, 50)
+        let spring = forecast(around: skipped, rain: [1])
+        let next = try local(3, 8, 3)
+        XCTAssertEqual(next.timeIntervalSince(skipped), 600, "02:00 doesn't exist")
+        XCTAssertEqual(RideWeather.assess(spring, from: skipped, to: skipped.addingTimeInterval(1200))?.road, .rain(next))
+    }
+
+    /// A forecast that ends before the trip does can't call it dry.
+    func testAShortForecastMakesNoDryClaim() {
+        let short = (-2...0).map { WeatherHour(date: now.addingTimeInterval(Double($0) * 3600 - 60), celsius: 10) }
+        XCTAssertEqual(RideWeather.assess(short, from: now, to: now.addingTimeInterval(1800))?.road, .dry)
+        XCTAssertNil(RideWeather.assess(short, from: now, to: now.addingTimeInterval(7200)))
+        XCTAssertNil(RideWeather.assess(hours { _, _ in }, from: now.addingTimeInterval(6 * 3600), to: now.addingTimeInterval(9 * 3600)),
+                     "The forecast ends before this trip does")
     }
 
     // MARK: Debug launch arguments (S6)
@@ -393,6 +471,9 @@ final class RoadQualityTests: XCTestCase {
         let plan = try await planner.plan(from: Spot(lat: 40.7177, lon: -73.9571), to: Spot(lat: 40.7359, lon: -73.9911),
                                           rider: PlanRider(mode: 2), data: data, at: noon)
         XCTAssertNotEqual(plan.best, "skate")
-        XCTAssertTrue(plan.context.weather?.warning(at: noon)?.contains("Consider transit") == true)
+        let skate = try XCTUnwrap(plan.options.first { $0.kind == .skate })
+        let banner = try XCTUnwrap(plan.banner(for: skate))
+        XCTAssertTrue(banner.hasPrefix("Rain now. "), banner)
+        XCTAssertTrue(banner.hasSuffix(" recommended."), banner)
     }
 }

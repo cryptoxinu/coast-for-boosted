@@ -25,14 +25,14 @@ extension FeatureAuditTests {
         var first = try XCTUnwrap(Mileage(board, previous: nil))
         XCTAssertEqual(first.total, 0.36128, accuracy: 0.000001)
         XCTAssertNil(first.trip)
-        first.restartTrip()
+        first.restartTrip(setup: Setup())
         var prefs = Preferences()
         prefs.mileage = ["Mini": first]
         prefs = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs))
         board.ingest(.odometer, [0x20, 0x4e, 0, 0])
         var next = try XCTUnwrap(Mileage(board, previous: prefs.mileage?["Mini"]))
         XCTAssertEqual(try XCTUnwrap(next.trip), 0.36128, accuracy: 0.000001)
-        next.restartTrip()
+        next.restartTrip(setup: Setup())
         XCTAssertEqual(next.trip, 0)
         XCTAssertEqual(next.total, 0.72256, accuracy: 0.000001)
         XCTAssertTrue(prefs.rides.isEmpty)
@@ -48,7 +48,7 @@ extension FeatureAuditTests {
         board.ingest(.odometer, [255, 255, 255, 255])
         var first = try XCTUnwrap(Mileage(board, previous: nil))
         XCTAssertEqual(first.ticks, .max)
-        first.restartTrip()
+        first.restartTrip(setup: Setup())
         board.ingest(.odometer, [0, 0, 0])
         XCTAssertNil(Mileage(board, previous: first))
         board.ingest(.odometer, [0, 0, 0, 0])
@@ -176,7 +176,7 @@ extension FeatureAuditTests {
             return try XCTUnwrap(Mileage(board, previous: cursor.latest))
         }
         var first = try sample(1000, seconds: 0)
-        first.restartTrip()
+        first.restartTrip(setup: Setup())
         XCTAssertTrue(cursor.accept(first))
         XCTAssertTrue(cursor.accept(try sample(1200, seconds: 3)))
         XCTAssertFalse(cursor.accept(try sample(1500000, seconds: 4)))
@@ -296,13 +296,42 @@ extension FeatureAuditTests {
         XCTAssertEqual(row["modeSlot"] as? Int, 3)
         XCTAssertEqual(row["miles"] as? Double, ride.miles)
     }
+
+    /// Release 20 rides L4: a ride that switched to Hyper for a hill exports both modes with their miles and battery,
+    /// and its start temperature, in JSON and CSV.
+    func testExportsKeepModeSegmentsAndTemperature() throws {
+        var board = Snapshot.demo
+        board.ingest(.modeCount, [5])
+        let start = Date.now.addingTimeInterval(-1800)
+        var ride = try XCTUnwrap(Ride(board: board, source: "board/pack", setup: Preferences().setup, at: start))
+        let perMile = UInt32(ride.setup.ticks(miles: 1).rounded())
+        board.ingest(.odometer, withUnsafeBytes(of: (ride.startTicks + 2 * perMile).littleEndian) { Array($0) })
+        board.ingest(.battery, [70])
+        board.ingest(.mode, [4])
+        ride.observe(board, at: start.addingTimeInterval(600))
+        board.ingest(.odometer, withUnsafeBytes(of: (ride.startTicks + 3 * perMile).littleEndian) { Array($0) })
+        board.ingest(.battery, [60])
+        ride.observe(board, at: start.addingTimeInterval(900))
+        ride.celsius = 3.5
+        let row = try XCTUnwrap((JSONSerialization.jsonObject(with: Data(try RideExport.json([ride]).utf8)) as? [[String: Any]])?.first)
+        XCTAssertEqual(row["celsius"] as? Double, 3.5)
+        let segments = try XCTUnwrap(row["segments"] as? [[String: Any]])
+        XCTAssertEqual(segments.map { $0["modeSlot"] as? Int }, [3, 5])
+        XCTAssertEqual(segments[0]["miles"] as? Double ?? 0, 2, accuracy: 0.01)
+        XCTAssertEqual(segments[1]["miles"] as? Double ?? 0, 1, accuracy: 0.01)
+        XCTAssertEqual(segments.map { $0["batteryStart"] as? Int }, [82, 70])
+        XCTAssertEqual(segments.map { $0["batteryEnd"] as? Int }, [70, 60])
+        let csv = RideDataFile.csv([ride]).split(separator: "\n")
+        XCTAssertTrue(csv[0].contains(",modes,celsius,interrupted"))
+        XCTAssertTrue(csv[1].hasSuffix(",3;5,3.5,false"), String(csv[1]))
+    }
 }
 
 extension FeatureAuditTests {
     func testOneZeroPacketDoesNotEraseTripOrPoisonFutureReadings() throws {
         var board = Snapshot.demo
         var prior = try XCTUnwrap(Mileage(board, previous: nil))
-        prior.restartTrip()
+        prior.restartTrip(setup: Setup())
         var cursor = MileageCursor()
         board.ingest(.odometer, [0, 0, 0, 0])
         let falseReset = try XCTUnwrap(Mileage(board, previous: prior))

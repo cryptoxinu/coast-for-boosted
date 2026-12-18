@@ -6,15 +6,18 @@ struct Instruments: View {
     let packet: WatchPacket
     let bridge: WatchReceiver
     let ride: WatchRideController
-    @State private var page: WatchPage
+    @State private var page: Page
     @Environment(\.isLuminanceReduced) private var dimmed
     @Environment(\.scenePhase) private var phase
+
+    /// A followed trip's navigation leads the pager while it lasts.
+    enum Page: Hashable { case nav, board(WatchPage) }
 
     init(packet: WatchPacket, bridge: WatchReceiver, ride: WatchRideController) {
         self.packet = packet
         self.bridge = bridge
         self.ride = ride
-        _page = State(initialValue: packet.dashboard.startPage)
+        _page = State(initialValue: bridge.nav == nil ? .board(packet.dashboard.startPage) : .nav)
     }
 
     private var settings: WatchDashboard { packet.dashboard }
@@ -30,24 +33,33 @@ struct Instruments: View {
         // each page the top corners beside the clock for toolbar items, as watchOS 10 intends.
         NavigationStack {
             TabView(selection: $page) {
+                if let nav = bridge.nav {
+                    NavigationPage(nav: nav, accent: accent, alwaysOn: alwaysOn)
+                        .tag(Page.nav)
+                        .containerBackground(Color.black, for: .tabView)
+                }
                 ForEach(settings.pages, id: \.self) { page in
                     content(page)
-                        .tag(page)
+                        .tag(Page.board(page))
                         .containerBackground(Color.black, for: .tabView)
                 }
             }
             .tabViewStyle(.verticalPage)
         }
         .tint(accent)
-        .onChange(of: settings.openingPage) { _, _ in page = settings.startPage }
+        .onChange(of: settings.openingPage) { _, _ in if page != .nav { page = .board(settings.startPage) } }
         .onChange(of: settings.pages) { _, pages in
-            if !pages.contains(page) { page = settings.startPage }
+            if case .board(let shown) = page, !pages.contains(shown) { page = .board(settings.startPage) }
         }
-        // Like the Workout app, move to the readings once a ride starts.
+        // A trip starting on the phone brings its navigation forward; its end goes back to the readings.
+        .onChange(of: bridge.nav?.trip) { _, trip in
+            if trip != nil { page = .nav } else if page == .nav { page = .board(settings.startPage) }
+        }
+        // Like the Workout app, move to the readings once a ride starts, unless a trip is being followed.
         .onChange(of: workout.running) { _, running in
-            guard running, page == .ride, let face = settings.pages.first(where: { $0 == .board || $0 == .gps })
+            guard running, page == .board(.ride), let face = settings.pages.first(where: { $0 == .board || $0 == .gps })
             else { return }
-            page = face
+            page = .board(face)
         }
     }
 

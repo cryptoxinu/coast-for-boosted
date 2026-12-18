@@ -116,6 +116,70 @@ extension CoastUITests {
 }
 
 extension CoastUITests {
+    /// Screens H3: Battery & range shows the range Coast's fit has kept, never "Battery health", and the Battery log
+    /// says what Coast can't read rather than contradicting it.
+    @MainActor
+    func testBatteryScreensNeverClaimBatteryHealth() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-garage"]
+        app.launch()
+        let battery = app.buttons["Battery & range"]
+        XCTAssertTrue(battery.waitForExistence(timeout: 8))
+        battery.tap()
+        XCTAssertTrue(app.staticTexts["Coast estimate"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Battery health"].exists)
+        app.navigationBars.buttons.firstMatch.tap()
+        let log = app.buttons["Battery log"]
+        for _ in 0..<6 where !(log.exists && log.isHittable) { app.swipeUp() }
+        log.tap()
+        XCTAssertTrue(app.staticTexts["Coast can’t read cell voltages. Enter them from another tool."].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Coast can’t measure battery health."].exists)
+    }
+
+    /// Rides L2: Garage's readings name the controller's count as Board does.
+    @MainActor
+    func testGarageReadingsSayStockOdometer() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-garage"]
+        app.launch()
+        XCTAssertTrue(app.navigationBars["Garage"].waitForExistence(timeout: 8))
+        let readings = app.buttons["Readings"]
+        for _ in 0..<8 where !(readings.exists && readings.isHittable) { app.swipeUp() }
+        readings.tap()
+        XCTAssertTrue(app.staticTexts["Stock odometer"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Odometer"].exists)
+        app.navigationBars.buttons.firstMatch.tap()
+        let mileage = app.buttons["Odometer & trip"]
+        for _ in 0..<8 where !(mileage.exists && mileage.isHittable) { app.swipeDown() }
+        mileage.tap()
+        XCTAssertTrue(app.staticTexts["controllerTotal"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Stock odometer"].exists || app.staticTexts["Last reading"].exists)
+        XCTAssertFalse(app.staticTexts["Odometer"].exists)
+    }
+
+    /// Screens M4 and M5: the starting range is set where range is shown, with one name for the reserve, and the
+    /// Wheels screen no longer has a second "first estimate".
+    @MainActor
+    func testRangeSetupLivesOnBatteryAndRange() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-demo", "-garage"]
+        app.launch()
+        let battery = app.buttons["Battery & range"]
+        XCTAssertTrue(battery.waitForExistence(timeout: 8))
+        battery.tap()
+        XCTAssertTrue(app.staticTexts["Coast estimate"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(labelled(app, "Learns from your rides.").exists)
+        XCTAssertFalse(labelled(app, "Calibration").exists)
+        let starting = labelled(app, "Starting range")
+        for _ in 0..<4 where !(starting.exists && starting.isHittable) { app.swipeUp() }
+        XCTAssertTrue(starting.exists)
+        XCTAssertTrue(labelled(app, "Used until Coast learns from your rides.").exists)
+        XCTAssertTrue(labelled(app, "Reserve, ").exists)
+        XCTAssertFalse(labelled(app, "Low-battery level").exists)
+        XCTAssertTrue(labelled(app, "Learned from").exists)
+        attach(app, "Battery and range")
+    }
+
     @MainActor
     func testEfficiencyUsesSimulatedRides() {
         let app = XCUIApplication()
@@ -679,7 +743,7 @@ extension CoastUITests {
     @MainActor
     func testPlanCardShowsRoadQualityBarAndScore() {
         let app = XCUIApplication()
-        app.launchArguments = ["-plan", "-plan-sample"]
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-battery", "80"]
         app.launch()
         let quality = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Road quality '")).firstMatch
         XCTAssertTrue(quality.waitForExistence(timeout: 30))
@@ -687,7 +751,7 @@ extension CoastUITests {
         XCTAssertTrue(["Great", "Good", "Fair", "Rough"].contains { quality.label.contains($0) }, quality.label)
         XCTAssertFalse(app.descendants(matching: .any)["weatherWarning"].exists, "The sample is dry")
         attach(app, "Plan card with road quality")
-        app.buttons["Show details"].tap()
+        showDetails(app)
         XCTAssertTrue(quality.waitForExistence(timeout: 5))
         attach(app, "Trip detail with street mix")
     }
@@ -696,35 +760,304 @@ extension CoastUITests {
     @MainActor
     func testPlanFitsTheScreenAtTheLargestTextSize() {
         let app = XCUIApplication()
-        app.launchArguments = ["-plan", "-plan-sample", "-plan-clock", "04:30",
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-clock", "04:30", "-plan-battery", "80",
                                "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch()
         let quality = app.descendants(matching: .any)["roadQuality"].firstMatch
         XCTAssertTrue(quality.waitForExistence(timeout: 30))
-        let screen = app.windows.firstMatch.frame
-        // The main action is Go for a skate plan and Start for a mixed trip. Which one wins depends on the
-        // battery the simulator last saw, so check whichever is showing: this test is about layout.
-        // Only the hero shows one, but take the lowest match in case a hidden copy lingers.
-        let actions = [app.buttons["Directions in Apple Maps"].firstMatch, app.buttons["startTrip"].firstMatch].filter(\.exists)
-        guard let go = actions.max(by: { $0.frame.minY < $1.frame.minY }) else { return XCTFail("Plan shows neither Go nor Start") }
+        let screen = settledScreen(app)
+        // The main action is Go for a skate plan and Start for a mixed trip. Check whichever is showing: this test
+        // is about layout. A first match can be a copy off screen, so take the lowest one that is on it.
+        let actions = app.buttons.matching(NSPredicate(format: "identifier == 'openMaps' OR identifier == 'startTrip'"))
+            .allElementsBoundByIndex.filter(\.exists)
+        let onScreen = actions.filter { $0.frame.minY < screen.maxY && $0.frame.maxY > screen.minY }
+        guard let go = onScreen.max(by: { $0.frame.minY < $1.frame.minY }) ?? actions.first else {
+            return XCTFail("Plan shows neither Go nor Start")
+        }
         XCTAssertLessThanOrEqual(go.frame.maxX, screen.maxX + 1, "The main action is cut off: \(go.frame) in \(screen)")
         // At this size the action can start below the fold. Scrolling must bring it into reach.
-        for _ in 0..<6 where !go.isHittable { app.swipeUp() }
+        // Short drags: a full swipe can carry it past the visible band under the search field.
+        for _ in 0..<16 where !go.isHittable { nudge(app) }
         XCTAssertTrue(go.isHittable, "The main action can't be reached: \(go.frame) in \(screen)")
         XCTAssertLessThanOrEqual(quality.frame.maxX, screen.maxX + 1, "\(quality.frame)")
         attach(app, "Plan at AX5")
+
+        // At noon the sample has a skate, the L and the M15-SBS bus, then a skate: the longest icon strip.
+        // It wraps rather than widening the card.
+        app.terminate()
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-clock", "12:00", "-plan-battery", "80",
+                               "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        XCTAssertTrue(quality.waitForExistence(timeout: 30))
+        // A card whose id names two rides, "line:from:to" each, whatever the lines are called.
+        let twoRides = app.buttons.matching(NSPredicate(format: "identifier MATCHES %@", "option-(skate|walk)/[^/]+:[^/]+:[^/]+/[^/]+:[^/]+:[^/]+.*")).firstMatch
+        for _ in 0..<24 where !(twoRides.exists && twoRides.isHittable) { nudge(app) }
+        XCTAssertTrue(twoRides.exists, "The sample has a trip with a change")
+        XCTAssertLessThanOrEqual(twoRides.frame.maxX, screen.maxX + 1, "A multi-leg card runs off the screen: \(twoRides.frame) in \(screen)")
+        attach(app, "Multi-leg card at AX5")
     }
 
     @MainActor
     func testRainyPlanShowsTheWarningBanner() {
         let app = XCUIApplication()
-        app.launchArguments = ["-plan", "-plan-sample", "-plan-rain"]
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-rain", "-plan-battery", "80"]
         app.launch()
         let banner = app.descendants(matching: .any)["weatherWarning"]
         XCTAssertTrue(banner.waitForExistence(timeout: 30))
-        XCTAssertTrue(banner.label.contains("Rain likely"), banner.label)
-        XCTAssertTrue(banner.label.contains("Consider transit"), banner.label)
+        XCTAssertTrue(banner.label.hasPrefix("Rain now."), banner.label)
+        XCTAssertTrue(banner.label.hasSuffix(" recommended.") || banner.label.hasSuffix("Skate with care."), banner.label)
+        XCTAssertTrue(labelled(app, "out of the rain.").exists || labelled(app, "Less skating in the rain.").exists,
+                      "Under the banner, the hero says why rather than repeating it")
+        // Screens L6: the banner already says rain, so the conditions line doesn't.
+        let conditions = app.descendants(matching: .any)["planConditions"].firstMatch
+        XCTAssertTrue(conditions.exists)
+        XCTAssertFalse(conditions.label.contains("Rain"), conditions.label)
         attach(app, "Rain warning")
+    }
+
+    /// Scrolls the plan up by about a quarter of the screen.
+    private func nudge(_ app: XCUIApplication) {
+        let window = app.windows.firstMatch
+        window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
+            .press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)))
+    }
+
+    /// The window's frame once the launch zoom is over. Frames read during it are scaled, so this waits until the
+    /// window sits at the origin and stays put.
+    private func settledScreen(_ app: XCUIApplication) -> CGRect {
+        let window = app.windows.firstMatch
+        var screen = CGRect.null
+        let settled = expectation(for: NSPredicate { _, _ in
+            let now = window.frame
+            defer { screen = now }
+            return now.origin == .zero && now.width > 0 && now == screen
+        }, evaluatedWith: window)
+        wait(for: [settled], timeout: 15)
+        return screen
+    }
+
+    private func labelled(_ app: XCUIApplication, _ part: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", part)).firstMatch
+    }
+
+    /// Opens the sheet all the way, unless it already is.
+    private func showDetails(_ app: XCUIApplication) {
+        let details = app.buttons["Show details"]
+        if details.waitForExistence(timeout: 5) { details.tap() }
+        XCTAssertTrue(app.buttons["Show map"].waitForExistence(timeout: 5), "The sheet opens")
+    }
+
+    /// Every way stays on the list with its own line: the calmer skate, Apple's quicker one, and transit.
+    /// Each card can be chosen, and each has a one-tap start beside it.
+    @MainActor
+    func testPlanShowsEveryWayWithTagsAndReasons() {
+        let app = XCUIApplication()
+        // A full battery, the same on every run.
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-clock", "12:00", "-plan-battery", "100"]
+        app.launch()
+        // VoiceOver reads a card's tag first.
+        let recommended = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'option-' AND label BEGINSWITH 'Recommended'")).firstMatch
+        XCTAssertTrue(recommended.waitForExistence(timeout: 30))
+        showDetails(app)
+        let other = app.buttons["option-skate/alternate"]
+        for _ in 0..<6 where !(other.exists && other.isHittable) { app.swipeUp() }
+        XCTAssertTrue(other.isHittable, "Both skate routes are offered, whichever the battery favours")
+        // Screens H1: each skate route gives the minutes against the other one, and no card contradicts itself.
+        XCTAssertTrue([" min quicker · ", " min longer · ", "Same time · "].contains { other.label.contains($0) }, other.label)
+        for card in app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'option-'")).allElementsBoundByIndex {
+            XCTAssertFalse(card.label.contains("Faster route") || card.label.contains("Busier route"), card.label)
+            XCTAssertFalse(card.label.contains("quicker") && card.label.contains("slower"), card.label)
+        }
+        XCTAssertTrue(other.label.contains("Road safety "), other.label)
+        XCTAssertTrue(labelled(app, "protected lanes most of the way").exists, "The calmer route says what it gains")
+        // A route ruled out by the battery opens Maps instead, so it can't start a ride, and says why.
+        for id in ["skate", "skate/alternate"] {
+            let quick = app.buttons["quick-" + id]
+            let ruledOut = !(quick.value as? String ?? "").isEmpty
+            XCTAssertTrue(quick.label.hasPrefix(ruledOut ? "Open Apple Maps, cycling " : "Start trip, Skating "), quick.label)
+        }
+        let starts = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'quick-'"))
+        XCTAssertGreaterThanOrEqual(starts.count, 3)
+        XCTAssertEqual(Set(starts.allElementsBoundByIndex.map(\.label)).count, starts.count, "Each one-tap start has its own name")
+        attach(app, "Plan with every way")
+        other.tap()
+        XCTAssertTrue(other.isSelected, "One tap chooses the other route")
+        attach(app, "Other route chosen")
+    }
+
+    /// Screens H2: leaving for Apple Maps is named so, never "Go", and every card's one-tap action says where it goes.
+    @MainActor
+    func testPlanNamesEveryHandoffToMaps() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-clock", "12:00", "-plan-battery", "5"]
+        app.launch()
+        let skate = app.buttons["option-skate"]
+        XCTAssertTrue(skate.waitForExistence(timeout: 40))
+        showDetails(app)
+        for _ in 0..<6 where !(skate.exists && skate.isHittable) { app.swipeUp() }
+        skate.tap()
+        let open = app.buttons["openMaps"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5), "A ruled-out skate opens Maps")
+        XCTAssertTrue(open.label.hasPrefix("Open Apple Maps, cycling "), open.label)
+        XCTAssertFalse(app.buttons["Go"].exists)
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Directions in Apple Maps'")).count, 0)
+        for quick in app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'quick-'")).allElementsBoundByIndex {
+            XCTAssertTrue(quick.label.hasPrefix("Start trip, ") || quick.label.hasPrefix("Open Apple Maps, "), quick.label)
+        }
+        attach(app, "Ruled-out skate opens Maps")
+    }
+
+    /// Apple's transit card is always offered beside Coast's transit, says
+    /// what the tap does, opens Maps with no chooser, and says so inline when Maps doesn't open.
+    /// `-plan-maps-fails` stands in a Maps that refuses, so the test stays in Coast.
+    @MainActor
+    func testAppleTransitCardOpensMapsAndSaysWhenItCannot() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-clock", "12:00", "-plan-battery", "80", "-plan-maps-fails"]
+        app.launch()
+        let card = app.buttons["option-apple"]
+        XCTAssertTrue(card.waitForExistence(timeout: 40), "Shown even though Coast's own transit is quicker")
+        XCTAssertFalse(card.label.hasPrefix("Recommended"), card.label)
+        XCTAssertTrue(card.label.contains("Opens in Apple Maps"), card.label)
+        XCTAssertTrue(card.label.contains("Arrive "), card.label)
+        showDetails(app)
+        for _ in 0..<6 where !(card.exists && card.isHittable) { app.swipeUp() }
+        card.tap()
+        let open = app.buttons["openMaps"]
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        XCTAssertTrue(open.label.hasPrefix("Open Apple Maps, transit "), open.label)
+        XCTAssertTrue(open.label.hasSuffix(" min"), open.label)
+        XCTAssertTrue(labelled(app, "Opens Apple Maps with transit directions.").exists)
+        XCTAssertFalse(labelled(app, "Maps only").exists)
+        for _ in 0..<6 where !open.isHittable { app.swipeDown() }
+        attach(app, "Apple transit card")
+        open.tap()
+        let problem = app.descendants(matching: .any)["mapsProblem"].firstMatch
+        XCTAssertTrue(problem.waitForExistence(timeout: 5), "A Maps that doesn't open is said, under the buttons")
+        XCTAssertEqual(problem.label, "Couldn’t open Apple Maps. Check that Maps is installed.")
+        XCTAssertFalse(app.staticTexts["Navigate with"].exists, "No chooser for Apple's card")
+        XCTAssertFalse(app.buttons["tripNext"].exists, "No trip starts")
+        attach(app, "Apple Maps didn't open")
+        let quick = app.buttons["quick-apple"]
+        XCTAssertTrue(quick.label.hasPrefix("Open Apple Maps, transit "), quick.label)
+        let skate = app.buttons["option-skate"]
+        for _ in 0..<6 where !(skate.exists && skate.isHittable) { app.swipeUp() }
+        skate.tap()
+        XCTAssertFalse(problem.waitForExistence(timeout: 2), "Choosing another way clears it")
+    }
+
+    /// Screens M2: a skate the battery can't make says "Below reserve" everywhere, in words, never "Low battery" or "✕".
+    @MainActor
+    func testPlanSaysBelowReserveInWords() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-clock", "12:00", "-plan-battery", "5"]
+        app.launch()
+        let skate = app.buttons["option-skate"]
+        XCTAssertTrue(skate.waitForExistence(timeout: 40))
+        XCTAssertTrue(skate.label.lowercased().contains("below reserve"), skate.label)
+        XCTAssertFalse(labelled(app, "Low battery").exists)
+        XCTAssertFalse(labelled(app, "✕").exists)
+        attach(app, "Below reserve")
+
+        app.terminate()
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-clock", "12:00", "-plan-battery", "80"]
+        app.launch()
+        let card = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'option-' AND label CONTAINS 'arrive with '")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 40), "A card's battery is read as an arrival, not a bare percent")
+    }
+
+    /// Screens L2 and L7: with no plan the drag handle isn't offered as a button, and the Streets legend names its
+    /// sources without jargon.
+    @MainActor
+    func testEmptyPlanHasNoDeadHandleAndThePlainLegend() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-plan"]
+        app.launch()
+        XCTAssertTrue(app.textFields.firstMatch.waitForExistence(timeout: 20))
+        XCTAssertFalse(app.buttons["Show details"].exists, "Nothing to show yet")
+        app.buttons["Street colors"].tap()
+        let footer = app.staticTexts["Street data from NYC DOT and USGS. Subway and bus times from the MTA."]
+        XCTAssertTrue(app.navigationBars["Streets"].waitForExistence(timeout: 5))
+        for _ in 0..<4 where !footer.exists { app.swipeUp() }
+        XCTAssertTrue(footer.exists)
+        XCTAssertFalse(labelled(app, "Vision Zero").exists)
+        attach(app, "Streets legend")
+    }
+
+    /// Screens M8 and L1: at the largest text size the modes become full-width rows that keep growing, and the
+    /// suggestions start below the taller search field.
+    @MainActor
+    func testPlanModesAndSuggestionsAtTheLargestTextSize() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-clock", "12:00", "-plan-battery", "80",
+                               "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        let first = app.buttons["mode-0"], second = app.buttons["mode-1"]
+        for _ in 0..<12 where !(first.exists && first.isHittable) { nudge(app) }
+        XCTAssertTrue(first.exists && second.exists, "The selected way has a mode picker")
+        XCTAssertEqual(first.frame.minX, second.frame.minX, accuracy: 1, "Rows, not segments")
+        XCTAssertGreaterThan(second.frame.minY, first.frame.maxY - 1)
+        XCTAssertGreaterThanOrEqual(first.frame.height, 44)
+        attach(app, "Modes at AX5")
+
+        let field = app.textFields.firstMatch
+        for _ in 0..<12 where !field.isHittable { app.swipeDown() }
+        field.tap()
+        field.typeText("Bry")
+        let list = app.descendants(matching: .any)["planSuggestions"].firstMatch
+        XCTAssertTrue(list.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(list.frame.minY, field.frame.maxY, "The first suggestion isn't under the search field")
+    }
+
+    /// Screens L15: the selected transit card leaves "Leave by" to the departure line above it.
+    @MainActor
+    func testSelectedTransitCardDoesNotRepeatLeaveBy() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-live-sample", "-plan-clock", "12:00", "-plan-battery", "80"]
+        app.launch()
+        let selected = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'option-' AND label BEGINSWITH 'Recommended'")).firstMatch
+        XCTAssertTrue(selected.waitForExistence(timeout: 40))
+        XCTAssertTrue(app.descendants(matching: .any)["tripDepartures"].firstMatch.waitForExistence(timeout: 10), "The departure line")
+        XCTAssertFalse(selected.label.contains("Leave by"), selected.label)
+        let others = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'option-' AND label CONTAINS 'Leave by'"))
+        XCTAssertGreaterThan(others.count, 0, "Unselected cards still say it")
+    }
+
+    /// At the largest text size the search field's clear button and the map buttons stay inside the window and can
+    /// be tapped.
+    @MainActor
+    func testSearchAndMapButtonsStayOnScreenAtTheLargestTextSize() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-short", "-plan-clock", "12:00", "-plan-battery", "80",
+                               "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        XCTAssertTrue(labelled(app, "Short walk · leave the board.").waitForExistence(timeout: 30), "The plan is ready")
+        let whole = app.buttons["Show whole route"]
+        let screen = settledScreen(app)
+        attach(app, "Search and map buttons at AX5")
+        for button in [app.buttons["Clear destination"], app.buttons["Street colors"], whole] {
+            XCTAssertTrue(button.exists, button.description)
+            XCTAssertTrue(screen.contains(button.frame), "\(button.label) at \(button.frame) leaves the window \(screen)")
+            XCTAssertTrue(button.isHittable, "\(button.label) can be tapped")
+        }
+        // The panel's cards and their one-tap buttons keep inside the screen's width too.
+        let cards = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'option-' OR identifier BEGINSWITH 'quick-'"))
+        XCTAssertGreaterThan(cards.count, 2)
+        for card in cards.allElementsBoundByIndex {
+            XCTAssertTrue(card.frame.minX >= screen.minX && card.frame.maxX <= screen.maxX,
+                          "\(card.identifier) at \(card.frame) runs past the screen \(screen)")
+        }
+    }
+
+    @MainActor
+    func testAShortTripRecommendsWalking() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-short", "-plan-clock", "12:00", "-plan-battery", "80"]
+        app.launch()
+        XCTAssertTrue(labelled(app, "Short walk · leave the board.").waitForExistence(timeout: 30))
+        XCTAssertTrue(app.buttons["quick-walk"].exists, "Walking starts in one tap")
+        XCTAssertTrue(app.buttons["quick-walk"].label.hasPrefix("Start trip, Walking "), app.buttons["quick-walk"].label)
+        attach(app, "Short walk")
     }
 
     private func attach(_ app: XCUIApplication, _ name: String) {

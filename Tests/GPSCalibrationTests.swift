@@ -132,6 +132,7 @@ final class GPSCalibrationTests: XCTestCase {
         XCTAssertFalse(s.applicable)
         XCTAssertNotNil(s.cause)
         var prefs = Preferences()
+        prefs.tuningBoard = "A"
         prefs.setup = setup
         prefs.apply(s)
         XCTAssertEqual(prefs.setup.calibration, 1.4, "Never applied")
@@ -139,16 +140,17 @@ final class GPSCalibrationTests: XCTestCase {
 
     func testApplyKeepsHistoryAndUndoRestores() throws {
         var prefs = Preferences()
+        prefs.tuningBoard = "A"
         prefs.parts = Parts(mm: 105, teeth: 68)
         prefs.rides = [ride(check(implied: 1.06, miles: 3))]
-        let s = try XCTUnwrap(CalibrationAdvisor.suggestion(rides: prefs.rides, setup: prefs.setup, since: prefs.calibrationDismissed))
+        let s = try XCTUnwrap(CalibrationAdvisor.suggestion(rides: prefs.rides, setup: prefs.setup, since: prefs.calibrationDismissed(for: "A")))
         let applied = start.addingTimeInterval(86400)
         prefs.apply(s, at: applied)
         XCTAssertEqual(prefs.setup.calibration, 1.06, accuracy: 0.0001)
         XCTAssertTrue(prefs.valid)
         XCTAssertEqual(prefs.calibrationHistory?.count, 1)
         XCTAssertEqual(prefs.lastCalibrationChange?.from, 1)
-        XCTAssertNil(CalibrationAdvisor.suggestion(rides: prefs.rides, setup: prefs.setup, since: prefs.calibrationDismissed))
+        XCTAssertNil(CalibrationAdvisor.suggestion(rides: prefs.rides, setup: prefs.setup, since: prefs.calibrationDismissed(for: "A")))
         prefs.parts = nil
         XCTAssertNil(prefs.lastCalibrationChange, "Undo belongs to the other setup")
         XCTAssertFalse(prefs.undoCalibration())
@@ -159,6 +161,264 @@ final class GPSCalibrationTests: XCTestCase {
         let otherSetup = CalibrationSuggestion(setup: Setup(), calibration: 1.06, measured: 1.06, rides: 1, miles: 3, applicable: true, cause: nil)
         prefs.apply(otherSetup)
         XCTAssertEqual(prefs.setup.calibration, 1, "Suggestion for other parts is ignored")
+    }
+
+    /// Two boards on the same wheels with opposite GPS errors. Each board gets its own suggestion, and dismissing one
+    /// leaves the other's alone.
+    @MainActor
+    func testEachBoardGetsItsOwnSuggestionAndDismissal() throws {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let a = UUID(), b = UUID()
+        func rides(_ board: UUID, implied: Double) -> [Ride] {
+            (1...3).map { day in
+                var ride = ride(check(implied: implied, miles: 1.5), days: Double(day))
+                ride.source = board.uuidString + "/pack"
+                return ride
+            }
+        }
+        store.set(a.uuidString, forKey: "paired")
+        let first = BoardSession(defaults: store)
+        first.clock = { [start] in start.addingTimeInterval(10 * 86400) }
+        first.prefs.parts = Parts(mm: 105, teeth: 68)
+        first.prefs.rides = rides(a, implied: 1.06) + rides(b, implied: 0.94)
+        XCTAssertEqual(try XCTUnwrap(first.calibrationSuggestion, "Only A's rides").calibration, 1.06, accuracy: 0.0001)
+        first.dismissCalibration()
+        XCTAssertNil(first.calibrationSuggestion)
+
+        store.set(b.uuidString, forKey: "paired")
+        let second = BoardSession(defaults: store)
+        XCTAssertEqual(second.prefs.rides.count, 6)
+        XCTAssertEqual(try XCTUnwrap(second.calibrationSuggestion, "A's dismissal isn't B's").calibration, 0.94, accuracy: 0.0001)
+        second.dismissCalibration()
+        second.disconnect(forget: true)
+        XCTAssertNil(second.prefs.calibrationDismissals?[b.uuidString], "Forget board drops its dismissal")
+        XCTAssertNotNil(second.prefs.calibrationDismissals?[a.uuidString])
+    }
+
+    // MARK: Applied calibration per board
+
+    /// An empty garage in its own defaults, removed after the test.
+    private func garage() throws -> UserDefaults {
+        let suite = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        return store
+    }
+
+    /// Three days of steady GPS on `board` at `implied` × its board speed, on Boosted 68T wheels.
+    private func rides(_ board: UUID, implied: Double) -> [Ride] {
+        (1...3).map { day in
+            var ride = ride(check(implied: implied, miles: 1.5), days: Double(day))
+            ride.source = board.uuidString + "/pack"
+            return ride
+        }
+    }
+
+    /// Opens the garage as a new launch would and connects `board`, reading 10 mph before gearing, as Board,
+    /// the widget and the Watch get it.
+    @MainActor
+    private func connect(_ board: UUID, in store: UserDefaults) -> BoardSession {
+        let session = BoardSession(defaults: store)
+        session.clock = { [start] in start.addingTimeInterval(10 * 86400) }
+        session.simulateConnection(board: moving, id: board)
+        return session
+    }
+
+    /// A board reading 10 mph before gearing, two seconds before `start`.
+    private var moving: Snapshot {
+        var snapshot = Snapshot.demo
+        snapshot.ingest(.speed, [0x40, 0xf2], at: start.addingTimeInterval(-2))
+        return snapshot
+    }
+
+    /// `prefs` as a build before F6 saved it: one calibration per parts, under `tuning`, and nothing per board.
+    private func savedBeforeF6(_ prefs: Preferences) throws -> Data {
+        let data = try JSONEncoder().encode(prefs)
+        var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object["boardTuning"] = nil
+        object["tuningBoard"] = nil
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+
+    /// 10 stock mph on Boosted 68T wheels, before any calibration.
+    private let geared = 10.808823529
+
+    /// Two boards on the same wheels with opposite GPS errors. Applying one board's suggestion changes only that
+    /// board's speed, distance and range, and each board undoes only its own change.
+    @MainActor
+    func testEachBoardKeepsItsOwnAppliedCalibrationAndUndo() throws {
+        let store = try garage()
+        let a = UUID(), b = UUID()
+        let first = connect(a, in: store)
+        first.prefs.parts = Parts(mm: 105, teeth: 68)
+        first.prefs.rides = rides(a, implied: 1.06) + rides(b, implied: 0.94)
+        first.applyCalibration(try XCTUnwrap(first.calibrationSuggestion))
+        XCTAssertEqual(first.prefs.setup.calibration, 1.06, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(first.correctedSpeed(at: start)), geared * 1.06, accuracy: 0.0001)
+        // Switching boards without relaunching.
+        first.disconnect()
+        first.simulateConnection(board: moving, id: b)
+        XCTAssertEqual(first.prefs.setup.calibration, 1, "A's calibration isn't B's")
+        XCTAssertEqual(try XCTUnwrap(first.correctedSpeed(at: start)), geared, accuracy: 0.0001)
+
+        let second = connect(b, in: store)
+        XCTAssertEqual(second.prefs.setup.calibration, 1, "A's calibration isn't B's")
+        XCTAssertEqual(try XCTUnwrap(second.correctedSpeed(at: start)), geared, accuracy: 0.0001)
+        XCTAssertEqual(second.ridingSetup.factor, Setup(parts: Parts(mm: 105, teeth: 68)).factor, accuracy: 0.0001)
+        XCTAssertNil(second.prefs.lastCalibrationChange, "A's Undo isn't B's")
+        second.applyCalibration(try XCTUnwrap(second.calibrationSuggestion))
+        XCTAssertEqual(second.prefs.setup.calibration, 0.94, accuracy: 0.0001)
+
+        let again = connect(a, in: store)
+        XCTAssertEqual(again.prefs.setup.calibration, 1.06, accuracy: 0.0001, "B's Apply leaves A alone")
+        XCTAssertEqual(try XCTUnwrap(again.correctedSpeed(at: start)), geared * 1.06, accuracy: 0.0001)
+        XCTAssertEqual(again.prefs.lastCalibrationChange?.to ?? 0, 1.06, accuracy: 0.0001)
+        XCTAssertTrue(again.prefs.undoCalibration())
+        XCTAssertEqual(again.prefs.setup.calibration, 1)
+
+        let last = connect(b, in: store)
+        XCTAssertEqual(last.prefs.setup.calibration, 0.94, accuracy: 0.0001, "A's Undo leaves B alone")
+        XCTAssertEqual(last.prefs.lastCalibrationChange?.from, 1)
+        XCTAssertTrue(last.prefs.undoCalibration())
+        XCTAssertEqual(last.prefs.setup.calibration, 1)
+    }
+
+    /// Settings saved before F6 kept one calibration per parts for every board. Each saved board keeps those numbers,
+    /// with its own Undo, and from then on changes only its own. A has a controller record, B is the paired board
+    /// without one, and C is a two-mode board, which never gets a record, known by its GPS dismissal.
+    @MainActor
+    func testSavedCalibrationKeepsEveryBoardsNumbersAfterUpdate() throws {
+        let store = try garage()
+        let a = UUID(), b = UUID(), c = UUID()
+        var old = Preferences()
+        old.parts = nil
+        old.setup.calibration = 1.02
+        old.parts = Parts(mm: 105, teeth: 68)
+        old.setup.calibration = 1.07
+        old.calibrationHistory = [CalibrationChange(date: start, key: old.setup.key, from: 1, to: 1.07)]
+        let record = try XCTUnwrap(ControllerRecord(.demo))
+        old.controllerRecords = [a.uuidString: record]
+        old.calibrationDismissals = [c.uuidString: start]
+        var ride = RouteFixture.ride(start: start, miles: 2)
+        ride.setup = old.setup
+        ride.source = a.uuidString + "/pack"
+        old.rides = [ride]
+        let miles = ride.miles
+        store.set(try savedBeforeF6(old), forKey: "garage")
+        store.set(b.uuidString, forKey: "paired")
+
+        let first = connect(a, in: store)
+        XCTAssertEqual(first.prefs.setup.calibration, 1.07, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(first.correctedSpeed(at: start)), geared * 1.07, accuracy: 0.0001)
+        XCTAssertEqual(first.prefs.rides.first?.miles ?? 0, miles, accuracy: 0.000001)
+        XCTAssertEqual(first.prefs.lastCalibrationChange?.from, 1)
+        first.prefs.parts = nil
+        XCTAssertEqual(first.prefs.setup.calibration, 1.02, accuracy: 0.0001)
+        first.prefs.parts = Parts(mm: 105, teeth: 68)
+        XCTAssertTrue(first.prefs.undoCalibration())
+        XCTAssertEqual(first.prefs.setup.calibration, 1)
+
+        let second = connect(b, in: store)
+        XCTAssertEqual(second.prefs.setup.calibration, 1.07, accuracy: 0.0001, "A's Undo leaves B's saved calibration")
+        XCTAssertEqual(try XCTUnwrap(second.correctedSpeed(at: start)), geared * 1.07, accuracy: 0.0001)
+        XCTAssertEqual(second.prefs.lastCalibrationChange?.from, 1, "B keeps its own Undo")
+        second.prefs.parts = nil
+        XCTAssertEqual(second.prefs.setup.calibration, 1.02, accuracy: 0.0001)
+        second.prefs.parts = Parts(mm: 105, teeth: 68)
+
+        let third = connect(c, in: store)
+        XCTAssertEqual(third.prefs.setup.calibration, 1.07, accuracy: 0.0001, "A two-mode board keeps its number too")
+        XCTAssertEqual(third.prefs.lastCalibrationChange?.from, 1)
+        // An older build still reads the shared value it saved.
+        let saved = try JSONDecoder().decode(Preferences.self, from: try XCTUnwrap(store.data(forKey: "garage")))
+        XCTAssertEqual(saved.tuning, old.tuning)
+    }
+
+    /// A garage that can't be read is kept for recovery. Opening the app must not save the empty defaults over it.
+    @MainActor
+    func testAnUnreadableGarageIsNotOverwritten() throws {
+        let store = try garage()
+        let unreadable = Data("{\"tuning\": 3}".utf8)
+        store.set(unreadable, forKey: "garage")
+        store.set(UUID().uuidString, forKey: "paired")
+        let session = BoardSession(defaults: store)
+        XCTAssertEqual(session.prefs.setup.calibration, 1)
+        XCTAssertEqual(store.data(forKey: "garage"), unreadable)
+    }
+
+    /// The demo keeps its own calibration in memory, and the board's comes back after it.
+    @MainActor
+    func testTheDemoLeavesTheBoardsCalibrationAlone() throws {
+        let store = try garage()
+        let a = UUID()
+        let session = connect(a, in: store)
+        session.prefs.parts = Parts(mm: 105, teeth: 68)
+        session.prefs.rides = rides(a, implied: 1.06)
+        session.applyCalibration(try XCTUnwrap(session.calibrationSuggestion))
+        session.disconnect()
+        let saved = store.data(forKey: "garage")
+        session.preview()
+        XCTAssertEqual(session.prefs.setup.calibration, 1)
+        session.prefs.setup.calibration = 0.9
+        session.disconnect()
+        XCTAssertEqual(session.prefs.tuningBoard, a.uuidString)
+        XCTAssertEqual(session.prefs.setup.calibration, 1.06, accuracy: 0.0001)
+        XCTAssertEqual(store.data(forKey: "garage"), saved, "Nothing from the demo was saved")
+    }
+
+    /// A board this phone hasn't saved starts uncalibrated, after an update and after another board applied one.
+    @MainActor
+    func testANewBoardStartsUncalibrated() throws {
+        let store = try garage()
+        var old = Preferences()
+        old.parts = Parts(mm: 105, teeth: 68)
+        old.setup.calibration = 1.07
+        old.controllerRecords = [UUID().uuidString: try XCTUnwrap(ControllerRecord(.demo))]
+        store.set(try savedBeforeF6(old), forKey: "garage")
+
+        let fresh = connect(UUID(), in: store)
+        XCTAssertEqual(fresh.prefs.setup.calibration, 1, "Not saved before the update")
+        XCTAssertNil(fresh.prefs.lastCalibrationChange)
+        XCTAssertEqual(try XCTUnwrap(fresh.correctedSpeed(at: start)), geared, accuracy: 0.0001)
+
+        let empty = try garage()
+        let a = UUID()
+        let first = connect(a, in: empty)
+        first.prefs.parts = Parts(mm: 105, teeth: 68)
+        first.prefs.rides = rides(a, implied: 1.06)
+        first.applyCalibration(try XCTUnwrap(first.calibrationSuggestion))
+        XCTAssertEqual(first.prefs.setup.calibration, 1.06, accuracy: 0.0001)
+        let next = connect(UUID(), in: empty)
+        XCTAssertEqual(next.prefs.setup.calibration, 1, "Saved after A applied its own")
+        XCTAssertNil(next.prefs.lastCalibrationChange)
+    }
+
+    /// Forget board in Garage removes that board's calibration and Undo. Pairing it again starts at 1.0, and the
+    /// other board keeps its own.
+    @MainActor
+    func testForgettingABoardRemovesItsCalibration() throws {
+        let store = try garage()
+        let a = UUID(), b = UUID()
+        let first = connect(a, in: store)
+        first.prefs.parts = Parts(mm: 105, teeth: 68)
+        first.prefs.rides = rides(a, implied: 1.06) + rides(b, implied: 0.94)
+        first.applyCalibration(try XCTUnwrap(first.calibrationSuggestion))
+        let second = connect(b, in: store)
+        second.applyCalibration(try XCTUnwrap(second.calibrationSuggestion))
+
+        let forgotten = connect(a, in: store)
+        XCTAssertEqual(forgotten.prefs.setup.calibration, 1.06, accuracy: 0.0001)
+        forgotten.disconnect(forget: true)
+        let returning = connect(a, in: store)
+        XCTAssertEqual(returning.prefs.setup.calibration, 1, "Forget removed A's calibration")
+        XCTAssertNil(returning.prefs.lastCalibrationChange, "and its Undo")
+        XCTAssertEqual(try XCTUnwrap(returning.correctedSpeed(at: start)), geared, accuracy: 0.0001)
+
+        let other = connect(b, in: store)
+        XCTAssertEqual(other.prefs.setup.calibration, 0.94, accuracy: 0.0001)
+        XCTAssertEqual(other.prefs.lastCalibrationChange?.from, 1)
     }
 
     func testLikelyCauseNamesCandidatesNotCertainty() throws {

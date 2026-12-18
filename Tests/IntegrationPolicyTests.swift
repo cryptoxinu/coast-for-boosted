@@ -195,9 +195,6 @@ extension IntegrationPolicyTests {
         options.title = "  Weekend  "
         options.underneath = true
         options.distance = .trip
-        options.showLights = false
-        options.showModes = false
-        options.rangeFirst = true
         session.prefs.appearance = options
         XCTAssertEqual(session.prefs.boardName, "Weekend")
         session.preview()
@@ -210,6 +207,20 @@ extension IntegrationPolicyTests {
         XCTAssertNil(restored.savedID)
         XCTAssertFalse(restored.autoConnect)
         XCTAssertTrue(restored.prefs.rides.isEmpty)
+    }
+
+    /// `rangeFirst`, `showModes` and `showLights` lost their screen and their reader. Dashboards saved with
+    /// them still decode, and new saves leave them out.
+    func testRetiredDashboardSwitchesStillDecodeAndAreNoLongerSaved() throws {
+        let saved = Data(#"{"title":"Weekend","underneath":true,"distance":"trip","rangeFirst":true,"showModes":false,"showLights":false}"#.utf8)
+        let options = try JSONDecoder().decode(DashboardOptions.self, from: saved)
+        var expected = DashboardOptions()
+        expected.title = "Weekend"
+        expected.underneath = true
+        expected.distance = .trip
+        XCTAssertEqual(options, expected)
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(options)) as? [String: Any])
+        XCTAssertEqual(Set(fields.keys), ["title", "underneath", "distance"])
     }
 
     func testDashboardTitleHasAFallbackAndLengthLimit() {
