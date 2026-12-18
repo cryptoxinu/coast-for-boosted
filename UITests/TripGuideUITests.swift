@@ -72,7 +72,7 @@ final class TripGuideUITests: XCTestCase {
         let next = app.buttons["tripNext"]
         XCTAssertTrue(next.waitForExistence(timeout: 8))
         XCTAssertTrue(label(app, "Recording this leg").waitForExistence(timeout: 8))
-        XCTAssertTrue(label(app, "Next in").exists)
+        XCTAssertTrue(label(app, "live, in").exists, "The countdown names its source")
         shot(app, "trip-2-skate-to-station")
         next.tap()
         XCTAssertTrue(label(app, "Get off at").waitForExistence(timeout: 4))
@@ -179,5 +179,119 @@ final class TripGuideUITests: XCTestCase {
             from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: max(-300, min(300, move)))),
                        withVelocity: .slow, thenHoldForDuration: 0.3)
         }
+    }
+
+    /// S21 §3.7.3 items 1 and 2 at the default size and at accessibility XXXL: the plan's departure line and the guide's
+    /// steps read "Board the … at …", "Get off at … · N stops" and "scheduled", agree on the first departure, and
+    /// nothing is clipped at the right edge (F2: "About every 4 min from Bedford Av" was cut off at AX5).
+    @MainActor
+    func testTransitStepsAndLargestText() {
+        for large in [false, true] { transitSteps(large: large) }
+    }
+
+    /// Drags the sheet a little at a time until `element` sits in the lower middle of the screen, fully shown.
+    @MainActor
+    private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
+        let window = app.windows.firstMatch.frame
+        for _ in 0..<10 {
+            let frame = element.frame
+            let target = window.height * 0.62
+            guard frame.minY < window.height * 0.45 || frame.maxY > window.height - 110 else { return }
+            let move = max(-250, min(250, target - frame.midY))
+            let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: move)), withVelocity: .slow,
+                       thenHoldForDuration: 0.3)
+        }
+    }
+
+    /// At the largest text, each of the trip's other ways stacks its lines, its first time with that
+    /// time's source, and its minutes, so none is cut off, and VoiceOver reads the way, the time, the source and the
+    /// minutes as one element. Live sample times, so the source words are the longest ones.
+    @MainActor
+    func testOtherWaysReadWholeAtTheLargestText() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-offline", "-plan-live-sample", "-plan-clock", "13:00", "-trip-no-location",
+                               "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        let start = app.buttons["startTrip"]
+        XCTAssertTrue(start.waitForExistence(timeout: 40))
+        reveal(start, in: app)
+        start.tap()
+        let coast = app.buttons["followInCoast"]
+        XCTAssertTrue(coast.waitForExistence(timeout: 5))
+        coast.tap()
+        XCTAssertTrue(app.buttons["tripNext"].waitForExistence(timeout: 8))
+        let ways = app.buttons.matching(identifier: "tripOtherWay")
+        let way = ways.firstMatch
+        for _ in 0..<16 where !(way.exists && way.isHittable) { app.swipeUp() }
+        XCTAssertTrue(way.exists, "The sample trip has other ways")
+        let window = app.windows.firstMatch.frame
+        for index in 0..<ways.count {
+            let row = ways.element(boundBy: index)
+            guard row.exists, row.frame.height > 0 else { continue }
+            let label = row.label
+            XCTAssertTrue(label.hasPrefix("Skate") || label.hasPrefix("Walk"), "The way first: \(label)")
+            XCTAssertTrue(label.contains(" train") || label.contains(" bus"), "Its lines: \(label)")
+            XCTAssertTrue(label.contains("live time") || label.contains("scheduled time") || label.contains("no times known"),
+                          "Its time's source: \(label)")
+            XCTAssertTrue(label.hasSuffix(" minutes"), "Its minutes: \(label)")
+            XCTAssertLessThanOrEqual(row.frame.maxX, window.maxX + 0.5, "Not cut at the right edge: \(label)")
+            XCTAssertGreaterThanOrEqual(row.frame.minX, window.minX - 0.5)
+        }
+        reveal(way, in: app)
+        shot(app, "trip-other-ways-xxxl")
+        app.terminate()
+    }
+
+    @MainActor
+    private func transitSteps(large: Bool) {
+        let app = XCUIApplication()
+        let size = large ? "xxxl" : "default"
+        app.launchArguments = ["-plan", "-plan-sample", "-plan-offline", "-plan-clock", "13:00", "-trip-no-location"]
+            + (large ? ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] : [])
+        app.launch()
+        let start = app.buttons["startTrip"]
+        XCTAssertTrue(start.waitForExistence(timeout: 40))
+        let window = app.windows.firstMatch.frame
+        let departures = app.descendants(matching: .any)["tripDepartures"].firstMatch
+        XCTAssertTrue(departures.waitForExistence(timeout: 10))
+        reveal(departures, in: app)
+        XCTAssertTrue(departures.label.contains("scheduled") || departures.label.contains("Scheduled"),
+                      "Offline, the plan says its times are scheduled: \(departures.label)")
+        XCTAssertLessThanOrEqual(departures.frame.maxX, window.maxX + 0.5, "The departure line isn't cut at the right edge")
+        XCTAssertGreaterThanOrEqual(departures.frame.minX, window.minX - 0.5)
+        shot(app, "transit-plan-\(size)")
+
+        reveal(start, in: app)
+        start.tap()
+        let coast = app.buttons["followInCoast"]
+        XCTAssertTrue(coast.waitForExistence(timeout: 5))
+        XCTAssertTrue(coast.isSelected, "Coast guides its own trains by default")
+        coast.tap()
+        let next = app.buttons["tripNext"]
+        XCTAssertTrue(next.waitForExistence(timeout: 8))
+        let countdown = app.descendants(matching: .any)["tripCountdown"].firstMatch
+        XCTAssertTrue(countdown.waitForExistence(timeout: 4))
+        XCTAssertTrue(countdown.label.contains("scheduled"), "VoiceOver hears the source word: \(countdown.label)")
+        XCTAssertLessThanOrEqual(countdown.frame.maxX, window.maxX + 0.5)
+        shot(app, "transit-step-1-\(size)")
+
+        reveal(next, in: app)
+        next.tap()
+        XCTAssertTrue(label(app, "Board the ").waitForExistence(timeout: 4), "The ride step says what to do")
+        XCTAssertTrue(label(app, "Get off at ").exists)
+        XCTAssertTrue(label(app, " stops").exists || label(app, " stop").exists)
+        // Checked every run, not only when a child's identifier happens to show.
+        let onBoard = app.descendants(matching: .any)["tripOnBoard"].firstMatch
+        XCTAssertTrue(onBoard.waitForExistence(timeout: 4))
+        XCTAssertTrue(onBoard.label.contains("Get off at "), "Where to get off: \(onBoard.label)")
+        XCTAssertTrue(onBoard.label.contains("scheduled") || onBoard.label.contains("live"), "Read with its source: \(onBoard.label)")
+        for element in [label(app, "Board the "), onBoard] {
+            XCTAssertLessThanOrEqual(element.frame.maxX, window.maxX + 0.5, "Not cut at the right edge: \(element.label)")
+            XCTAssertGreaterThanOrEqual(element.frame.minX, window.minX - 0.5)
+        }
+        for _ in 0..<3 { app.swipeDown() }
+        shot(app, "transit-step-2-\(size)")
+        app.terminate()
     }
 }

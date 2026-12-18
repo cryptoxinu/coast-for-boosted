@@ -109,6 +109,37 @@ final class TripPromiseTests: XCTestCase {
         XCTAssertEqual(model.checks(for: "board").count, 1)
     }
 
+    /// Coast reroutes the skate leg halfway onto a way that makes it 40% longer. The ride is
+    /// compared with the leg as rerouted, noted, instead of falling outside the old leg's 15% and being dropped.
+    func testARerouteIsComparedWithTheWayItTook() async throws {
+        let store = try store()
+        let model = model(store)
+        try await plan(model)
+        let option = try XCTUnwrap(model.option)
+        let mode = try XCTUnwrap(option.battery?.mode)
+        let rides = FollowRides()
+        let recording = UUID()
+        rides.recording = (recording, nil)
+        let trips = session(store, promises: model)
+        let start = try XCTUnwrap(PlanView.tripStart(option, model: model, control: rides, board: "board"))
+        await start.begin(in: trips, choosing: .coast, opener: FakeOpener())
+        let trip = try XCTUnwrap(trips.guide?.id)
+        let planned = try XCTUnwrap(model.promise?.legs?.first)
+
+        let half = planned.miles / 2 * 1609.344
+        model.rerouted(trip: trip, skating: (0, LegReroute(left: half, meters: half * 1.8, base: 300, exposure: 0, predicted: 330)))
+        XCTAssertEqual(model.promise?.rerouted, true)
+        XCTAssertEqual(try XCTUnwrap(model.promise?.legs?.first).miles, planned.miles * 1.4, accuracy: 1e-9)
+
+        trips.next()
+        let saved = try ride(recording, miles: planned.miles * 1.4, spent: 20, mode: mode, trip: trip)
+        model.follow(nil, rides: [saved], board: "board", guiding: trips.guide?.state == .active)
+        let timing = model.timing(for: "board")
+        XCTAssertEqual(timing.count, 1, "The rerouted leg's time is learned")
+        XCTAssertEqual(timing.first?.rerouted, true)
+        XCTAssertEqual(timing.first?.predicted ?? 0, planned.predicted / 2 + 330, accuracy: 1e-6)
+    }
+
     // MARK: Release20-Plan M5
 
     /// Skate's Start is a guided trip. While its leg records, the step card shows the Plan's arrival, the same

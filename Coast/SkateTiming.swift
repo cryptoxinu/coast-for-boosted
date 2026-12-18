@@ -60,6 +60,27 @@ struct LegPrediction: Codable, Equatable, Sendable {
     }
 }
 
+/// A skate leg's new way from where Coast rerouted it, timed as Plan times a leg (`RerouteRanking.way`).
+struct LegReroute: Equatable, Sendable {
+    /// Meters of the replaced route still ahead when Coast rerouted.
+    let left: Double
+    /// The new way's meters.
+    let meters: Double
+    let base: Double
+    let exposure: Double
+    let predicted: Double
+}
+
+extension LegPrediction {
+    /// The leg as rerouted: the share of this prediction already ridden, then the new way. A rerouted ride is then
+    /// compared with the way it took, not the way it left, and its 15% check holds it to that.
+    func rerouted(_ way: LegReroute) -> LegPrediction {
+        let done = miles > 0 ? min(1, max(0, 1 - way.left / 1609.344 / miles)) : 0
+        return LegPrediction(miles: miles * done + way.meters / 1609.344, base: base * done + way.base, exposure: exposure * done + way.exposure,
+                             predicted: predicted * done + way.predicted, mode: mode, setup: setup)
+    }
+}
+
 /// A finished skate leg against its prediction, in seconds.
 struct TimingCheck: Codable, Equatable, Sendable {
     /// Pace-model and hill seconds before the rider's scale.

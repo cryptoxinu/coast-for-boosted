@@ -37,6 +37,8 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
     @ObservationIgnored private var expiry: Task<Void, Never>?
     /// Heart rate waiting for the session to activate.
     @ObservationIgnored private var pendingHeartRate: Data?
+    /// Answers about the phone's trip workout, waiting for the session to activate.
+    @ObservationIgnored private var pendingAcks: [Data] = []
     /// A start the iPhone may still be acting on, so ending the workout must withdraw it.
     @ObservationIgnored private var startSentAt: Date?
     @ObservationIgnored private var store = WatchPacketStore(defaults: .standard)
@@ -126,6 +128,20 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
         }
         pendingHeartRate = data
         if WCSession.default.activationState == .activated { sendPendingHeartRate() } else { start() }
+    }
+
+    /// Tells iPhone whether the trip workout it asked for runs. Queued with `transferUserInfo`, in order, so it arrives
+    /// even with Coast on iPhone in the background.
+    func send(workoutAck ack: WatchWorkoutAck) {
+        guard WCSession.isSupported(), let data = try? JSONEncoder().encode(ack) else { return }
+        pendingAcks.append(data)
+        if WCSession.default.activationState == .activated { sendPendingAcks() } else { start() }
+    }
+
+    private func sendPendingAcks() {
+        guard WCSession.default.activationState == .activated else { return }
+        for data in pendingAcks { WCSession.default.transferUserInfo([WatchWorkoutAck.key: data]) }
+        pendingAcks = []
     }
 
     private func sendPendingHeartRate() {
@@ -302,6 +318,7 @@ final class WatchReceiver: NSObject, WCSessionDelegate {
             self.sendIfReady()
             self.sendPendingCommand()
             self.sendPendingHeartRate()
+            self.sendPendingAcks()
         }
     }
 
@@ -400,13 +417,14 @@ extension WatchReceiver {
                            text: "Turn left onto Kent Ave", progress: 0.42, path: path, position: WatchNav.Point(lat: 40.72085, lon: -73.95985))
         if transit {
             nav.leg = .transit
-            nav.title = "L to 8 Av"
+            nav.title = "Board the L toward 8 Av at Bedford Av"
             nav.symbol = "tram.fill"
             nav.distance = nil
-            nav.text = "Get off at 14 St–Union Sq"
+            nav.text = "Board the L toward 8 Av at Bedford Av"
             nav.path = []
             nav.position = nil
-            nav.transit = .init(line: "L", board: "Bedford Av", exit: "14 St–Union Sq", stops: 4, stopsLeft: 2)
+            nav.transit = .init(line: "L", board: "Bedford Av", exit: "14 St–Union Sq", stops: 3, stopsLeft: nil, action: "Board",
+                                toward: "8 Av", departs: now.addingTimeInterval(360), source: "scheduled", next: "Lorimer St")
         }
         return nav
     }

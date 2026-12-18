@@ -199,8 +199,9 @@ struct TripMonitor: Codable, Equatable, Sendable {
 }
 
 /// When a wrong turn may ask Apple Maps for a new route (S22). Requests are spaced 20 s apart and capped at 12 a trip;
-/// a throttled or offline request waits before the next. In between, a pointer back. Saved with the trip on each
-/// request and failure. Whether the old route is still the way is decided when Apple's answer lands: distance alone
+/// an offline request backs off, and a throttled one waits out the app's Maps pause, the same one Plan's requests
+/// wait for (`MapsPause`). In between, a pointer back. Saved with the trip on each request and
+/// failure. Whether the old route is still the way is decided when Apple's answer lands: distance alone
 /// can't see a barrier.
 struct RerouteGate: Codable, Equatable, Sendable {
     enum Decision: Equatable, Sendable { case pointer, reroute }
@@ -211,8 +212,6 @@ struct RerouteGate: Codable, Equatable, Sendable {
     static let rejoinSlack = 30.0
     static let spacing = 20.0
     static let cap = 12
-    /// Apple Maps said it was busy: its own message asks for a minute.
-    static let busyPause = 60.0
     /// Offline or timed out: 20 s, doubling, up to this.
     static let longestBackoff = 160.0
 
@@ -240,9 +239,9 @@ struct RerouteGate: Codable, Equatable, Sendable {
         retryAt = nil
     }
 
-    mutating func failed(_ failure: PlanFailure, at now: Date) {
+    /// A throttled request starts or extends `maps`, and the trip waits as long as it says, saved with the trip.
+    mutating func failed(_ failure: PlanFailure, at now: Date, maps: MapsPause) {
         failures += 1
-        let wait = failure == .busy ? Self.busyPause : min(Self.longestBackoff, Self.spacing * pow(2, Double(failures - 1)))
-        retryAt = now + wait
+        retryAt = failure == .busy ? maps.throttled(at: now) : now + min(Self.longestBackoff, Self.spacing * pow(2, Double(failures - 1)))
     }
 }

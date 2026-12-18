@@ -222,6 +222,9 @@ struct WatchPacket: Codable, Equatable, Sendable {
 
     /// True after Forget board, so the Watch drops the old board's last readings. Older Watches ignore it.
     var noBoard: Bool?
+    /// The recording ride's own Watch workout choice: false for a ride the guide started on a trip whose workouts are
+    /// off, in every packet for that ride. Nil for a ride the rider started.
+    var rideWorkout: Bool?
 
     /// Sent recently enough to act on, whether or not the board is connected.
     func isRecent(at time: Date) -> Bool {

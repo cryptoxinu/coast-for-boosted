@@ -87,7 +87,7 @@ private struct SampleRoutes: RouteSource {
         }
     }
 
-    func transitMinutes(from: Spot, to: Spot) async throws -> Double { 34 }
+    func transitArrival(from: Spot, to: Spot, leaving: Date) async throws -> Date { leaving.addingTimeInterval(34 * 60) }
 
 
 }

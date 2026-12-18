@@ -1,6 +1,40 @@
 import XCTest
 @testable import Coast
 
+/// The Watch app's packet decoder from build 20: a Watch not yet updated decodes with this.
+private struct OldWatchNav: Codable {
+    struct Point: Codable { let lat: Double; let lon: Double }
+    struct Transit: Codable {
+        let line: String
+        let board: String
+        let exit: String
+        let stops: Int
+        let stopsLeft: Int?
+    }
+    struct Tap: Codable {
+        enum Kind: String, Codable { case turn, alert }
+        let id: String
+        let kind: Kind
+    }
+    var version = 1
+    let trip: UUID
+    let sequence: Int
+    let sentAt: Date
+    let validUntil: Date
+    var ended = false
+    var leg: String
+    var title: String
+    var symbol: String
+    var distance: String?
+    var text: String
+    var status: String?
+    var progress: Double
+    var path: [Point] = []
+    var position: Point?
+    var transit: Transit?
+    var tap: Tap?
+}
+
 final class WatchTests: XCTestCase {
     private func packet(at time: Date, connected: Bool = true, rideStart: Date? = nil,
                         readings: [WatchMetric: WatchReading]? = nil,
@@ -438,6 +472,171 @@ final class WatchTests: XCTestCase {
                        .idle)
         XCTAssertEqual(live.next(riding, at: start + .milliseconds(800), reachable: true, requested: false, lowPower: false),
                        .send, "After reachability returns the latest packet goes at once")
+    }
+
+    // MARK: Transit packet (S21 §3.7.3 item 5)
+
+    /// The largest transit packet the phone can send, with every new field full, fits 8 KiB at version 1. A Watch
+    /// still on the decoder from build 20 reads it and ignores the new fields; today's decoder reads an old phone's packet.
+    func testTransitPacketFitsAndOldDecoderIgnoresNewFields() throws {
+        let long = WatchNav.clip(String(repeating: "Wwwwwwww ", count: 20))
+        let at = Date(timeIntervalSince1970: 1_797_000_000)
+        var nav = WatchNav(trip: UUID(), sequence: Int64(Int32.max), sentAt: at, validUntil: at + 30, ended: false, leg: .transit,
+                           title: long, symbol: "tram.fill", distance: long, text: long, status: long, progress: 1,
+                           tap: .init(id: long, kind: .alert))
+        nav.path = (0..<WatchNav.maximumPoints).map { WatchNav.Point(lat: 40.123456789 + Double($0) / 1e4, lon: -73.987654321) }
+        nav.position = nav.path.last
+        nav.transit = .init(line: long, board: long, exit: long, stops: 99, stopsLeft: 98, action: "Board", toward: long,
+                            departs: at + 360, source: "live boarding", next: long)
+        nav.transit?.arrives = at + 2400
+        let data = try nav.encoded()
+        XCTAssertLessThanOrEqual(data.count, WatchNav.maximumBytes)
+        XCTAssertEqual(WatchNav.version, 1, "Still version 1: only optional fields were added")
+
+        let old = try JSONDecoder().decode(OldWatchNav.self, from: data)
+        XCTAssertEqual(old.version, 1)
+        XCTAssertEqual(old.transit?.line, long)
+        XCTAssertEqual(old.transit?.stops, 99)
+        XCTAssertEqual(old.transit?.stopsLeft, 98)
+        XCTAssertEqual(old.tap?.kind, .alert)
+
+        var inbox = WatchNavInbox()
+        XCTAssertEqual(inbox.receive(data, now: at + 1), .alert, "Today’s Watch takes it and taps once")
+        XCTAssertEqual(inbox.current?.transit?.source, "live boarding")
+
+        // A phone from before S21 sends none of the new fields.
+        let older = try JSONEncoder().encode(old)
+        XCTAssertFalse(String(decoding: older, as: UTF8.self).contains("action"))
+        let decoded = try JSONDecoder().decode(WatchNav.self, from: older)
+        XCTAssertEqual(decoded.transit, WatchNav.Transit(line: long, board: long, exit: long, stops: 99, stopsLeft: 98))
+    }
+
+    /// The Watch shows what to do first, then the line and where it goes, then the time with its source word, where to
+    /// get off and stops left. A phone from before S21 sends no action and the line leads as before.
+    func testWatchShowsActionFirstAndSourceWord() {
+        let departs = Date(timeIntervalSince1970: 1_797_000_000)
+        let time = departs.formatted(date: .omitted, time: .shortened)
+        let transit = WatchNav.Transit(line: "L", board: "Bedford Av", exit: "14 St–Union Sq", stops: 3, stopsLeft: nil, action: "Board",
+                                       toward: "8 Av", departs: departs, source: "scheduled", next: "1 Av")
+        XCTAssertEqual(transit.rows(stopsLeft: nil),
+                       ["Board", "L toward 8 Av", "\(time) · scheduled", "Get off at 14 St–Union Sq", "3 stops total", "Next: 1 Av"])
+        var live = transit
+        live.action = "Exit"
+        live.source = "live"
+        XCTAssertEqual(live.rows(stopsLeft: 1), ["Exit", "L toward 8 Av", "\(time) · live", "Get off at 14 St–Union Sq", "1 stop left", "Next: 1 Av"])
+        // Aboard, the useful time is the arrival, in the phone's words for its source.
+        let arrives = departs + 30 * 60
+        let arrival = arrives.formatted(date: .omitted, time: .shortened)
+        live.arrives = arrives
+        XCTAssertEqual(live.rows(stopsLeft: 1)[2], "Arrive \(arrival) · live")
+        var boarding = live
+        boarding.source = "live boarding"
+        XCTAssertEqual(boarding.rows(stopsLeft: 1)[2], "Arrive \(arrival) · scheduled", "The feed had no arrival time")
+        boarding.action = "Board"
+        XCTAssertEqual(boarding.rows(stopsLeft: nil)[2], "\(time) · live · arrival scheduled", "Before boarding, the departure")
+        // A next stop from the timetable alone is an estimate; a swapped line goes "to".
+        var estimate = transit
+        estimate.next = nil
+        estimate.nextAbout = "1 Av"
+        XCTAssertEqual(estimate.rows(stopsLeft: nil).last, "Next stop about 1 Av")
+        var swapped = transit
+        swapped.toward = nil
+        swapped.to = "14 St–Union Sq"
+        XCTAssertEqual(swapped.rows(stopsLeft: nil)[1], "L to 14 St–Union Sq")
+        let old = WatchNav.Transit(line: "L", board: "Bedford Av", exit: "1 Av", stops: 3, stopsLeft: 2)
+        XCTAssertEqual(old.rows(stopsLeft: 2), ["L", "Get off at 1 Av", "2 stops left"])
+    }
+
+    /// The card as NavigationPage lays it out: beside the line's badge goes where it heads, "toward" its terminal or,
+    /// for a line the feed swapped in, "to" the stop to get off.
+    /// The time stays under it, and VoiceOver reads every row as words.
+    func testTheTransitCardSaysWhereTheLineGoes() {
+        let departs = Date(timeIntervalSince1970: 1_797_000_000)
+        let time = departs.formatted(date: .omitted, time: .shortened)
+        var transit = WatchNav.Transit(line: "L", board: "Bedford Av", exit: "14 St–Union Sq", stops: 3, stopsLeft: nil, action: "Board",
+                                       toward: "8 Av", departs: departs, source: "scheduled")
+        XCTAssertEqual(transit.card(stopsLeft: nil),
+                       .init(action: "Board", beside: "toward 8 Av", details: ["\(time) · scheduled", "Get off at 14 St–Union Sq", "3 stops total"],
+                             spoken: "Board, L toward 8 Av, \(time), scheduled, Get off at 14 St–Union Sq, 3 stops total"))
+        transit.toward = nil
+        transit.to = "14 St–Union Sq"
+        XCTAssertEqual(transit.card(stopsLeft: nil).beside, "to 14 St–Union Sq")
+        XCTAssertEqual(transit.card(stopsLeft: nil).details.first, "\(time) · scheduled")
+        // A phone from before S21 names neither: the stop to get off goes beside the badge, as before.
+        let old = WatchNav.Transit(line: "L", board: "Bedford Av", exit: "1 Av", stops: 3, stopsLeft: 2)
+        XCTAssertEqual(old.card(stopsLeft: 2), .init(action: nil, beside: "Get off at 1 Av", details: ["2 stops left"],
+                                                     spoken: "L, Get off at 1 Av, 2 stops left"))
+    }
+
+    /// An aged card aboard with no arrival shows no time at all, never the departure already past; before boarding it
+    /// says when the run leaves, in the phone's words.
+    func testAnAgedCardAboardNeverShowsThePastDeparture() {
+        let departs = Date(timeIntervalSince1970: 1_797_000_000)
+        let ride = WatchNav.Transit(line: "L", board: "Bedford Av", exit: "14 St–Union Sq", stops: 3, stopsLeft: nil, action: "Ride",
+                                    toward: "8 Av", departs: departs, source: "live boarding")
+        XCTAssertEqual(ride.aged(asOf: departs + 60, now: departs + 400).rows(stopsLeft: nil),
+                       ["L toward 8 Av", "Get off at 14 St–Union Sq", "3 stops total"])
+        var board = ride
+        board.action = "Board"
+        let clock = { (date: Date) in date.formatted(date: .omitted, time: .shortened) }
+        XCTAssertEqual(board.aged(asOf: departs - 420, now: departs - 60).rows(stopsLeft: nil)[1],
+                       "about \(clock(departs)) · last seen 6 min ago")
+    }
+
+    /// With the phone suspended or out of reach, the Watch's live time expires as the phone's would.
+    /// After that it shows an aged estimate in the phone's words, "about" the time and when it was last seen, counting
+    /// on by the minute, and no action, source or next stop, so an old "Exit" or "live" is never taken as current. A
+    /// phone silent as long ages scheduled times too.
+    func testTheWatchShowsAnAgedEstimateOnceItsTimesExpire() throws {
+        XCTAssertEqual(WatchNav.Transit.feedLife, LiveTransit.staleAfter)
+        let sent = Date(timeIntervalSince1970: 1_797_000_000)
+        let fetched = sent - 60
+        let arrives = sent + 10 * 60
+        let clock = { (date: Date) in date.formatted(date: .omitted, time: .shortened) }
+        var aboard = WatchNav.Transit(line: "L", board: "Bedford Av", exit: "14 St–Union Sq", stops: 3, stopsLeft: 2, action: "Exit",
+                                      toward: "8 Av", departs: sent - 5 * 60, source: "live", next: "1 Av", arrives: arrives)
+        aboard.fetched = fetched
+        var nav = WatchNav(trip: UUID(), sequence: 1, sentAt: sent, validUntil: sent + 30, leg: .transit, title: "Ride the L",
+                           symbol: "tram.fill", text: "Ride the L", progress: 0.5, transit: aboard)
+        let expires = fetched + LiveTransit.staleAfter
+        XCTAssertEqual(nav.transitExpires, expires)
+        XCTAssertEqual(nav.shownTransit(at: expires - 1), aboard, "Live until the feed expires")
+        let aged = try XCTUnwrap(nav.shownTransit(at: expires))
+        XCTAssertNil(aged.action, "No Exit from an old time")
+        XCTAssertEqual(aged.rows(stopsLeft: nil),
+                       ["L toward 8 Av", "Arrive about \(clock(arrives)) · last seen 5 min ago", "Get off at 14 St–Union Sq", "3 stops total"])
+        XCTAssertEqual(nav.shownTransit(at: fetched + 7 * 60 + 59)?.rows(stopsLeft: nil)[1],
+                       "Arrive about \(clock(arrives)) · last seen 7 min ago")
+        // The card redraws when the distance ages, when the times expire, and each minute after.
+        let redraws = nav.redraws
+        XCTAssertEqual(Array(redraws.prefix(4)), [sent + 30, expires, fetched + 6 * 60, fetched + 7 * 60])
+        XCTAssertEqual(redraws, redraws.sorted())
+
+        // Before boarding, the departure; scheduled times age with the phone's silence.
+        var waiting = aboard
+        waiting.action = "Board"
+        waiting.source = "scheduled"
+        waiting.fetched = nil
+        nav.transit = waiting
+        XCTAssertEqual(nav.transitExpires, sent + LiveTransit.staleAfter)
+        XCTAssertEqual(nav.shownTransit(at: sent + LiveTransit.staleAfter - 1), waiting)
+        XCTAssertEqual(nav.shownTransit(at: sent + LiveTransit.staleAfter)?.rows(stopsLeft: nil),
+                       ["L toward 8 Av", "about \(clock(sent - 5 * 60)) · last seen 5 min ago", "Get off at 14 St–Union Sq", "3 stops total"])
+    }
+
+    /// Once the phone's own live time is too old, it sends no source word, the time and when it was
+    /// fetched. The Watch shows that as an aged estimate at once, never with a bare time that reads as current.
+    func testAPhonesAgedTimeShowsAsAnEstimateOnTheWatch() throws {
+        let sent = Date(timeIntervalSince1970: 1_797_000_000)
+        let fetched = sent - 6 * 60
+        let arrives = sent + 10 * 60
+        var transit = WatchNav.Transit(line: "L", board: "Bedford Av", exit: "14 St–Union Sq", stops: 3, stopsLeft: nil, action: "Ride",
+                                       toward: "8 Av", departs: sent - 9 * 60, source: nil, arrives: arrives)
+        transit.fetched = fetched
+        let nav = WatchNav(trip: UUID(), sequence: 1, sentAt: sent, validUntil: sent + 30, leg: .transit, title: "Ride the L",
+                           symbol: "tram.fill", text: "Ride the L", progress: 0.5, transit: transit)
+        XCTAssertEqual(try XCTUnwrap(nav.shownTransit(at: sent)).card(stopsLeft: nil).details.first,
+                       "Arrive about \(arrives.formatted(date: .omitted, time: .shortened)) · last seen 6 min ago")
     }
 }
 

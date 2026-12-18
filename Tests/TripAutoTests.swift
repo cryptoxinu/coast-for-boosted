@@ -15,10 +15,15 @@ final class FakeAlerts: TripAlerting {
 final class FakePromises: TripPromising {
     private(set) var closed: [Bool] = []
     private(set) var reroutes = 0
+    /// Each reroute's skate leg and new way, nil for a walk.
+    private(set) var ways: [(leg: Int, way: LegReroute)?] = []
     func bind(ride: UUID, option: String, leg: Int, trip: UUID) {}
     func switched(trip: UUID) {}
     func closed(trip: UUID, arrived: Bool) { closed.append(arrived) }
-    func rerouted(trip: UUID) { reroutes += 1 }
+    func rerouted(trip: UUID, skating: (leg: Int, way: LegReroute)?) {
+        reroutes += 1
+        ways.append(skating)
+    }
     func arrival(riding ride: Ride) -> Arrival? { nil }
 }
 
@@ -87,6 +92,8 @@ final class TripAutoTests: XCTestCase {
     private var alerts: FakeAlerts!
     private var promises: FakePromises!
     private var reroutes: FakeReroutes!
+    /// This test's own Apple Maps pause, so one test's throttle never holds another's requests.
+    private var maps: MapsPause!
     private var rideActivity: RideActivity!
     private var trips: TripSession!
 
@@ -98,6 +105,7 @@ final class TripAutoTests: XCTestCase {
         rides = FollowRides()
         reroutes = FakeReroutes()
         promises = FakePromises()
+        maps = MapsPause()
         rideActivity = RideActivity(host: FakeRideHost())
         trips = makeSession()
     }
@@ -120,6 +128,7 @@ final class TripAutoTests: XCTestCase {
                                   store: TripStore(url: folder.appending(path: "trip.json")), routes: reroutes, defaults: defaults,
                                   alerts: alerts, clock: { clock.now })
         session.promises = promises
+        session.maps = maps
         return session
     }
 
@@ -301,6 +310,32 @@ final class TripAutoTests: XCTestCase {
         XCTAssertEqual(trips.routes[0], corner)
     }
 
+    /// With the old route kept, "Back to route" aims where Apple's way joins it while the rider is
+    /// still on Apple's way there, not at the nearest point. Gone past it, the nearest point, as before.
+    func testBackToRouteAimsWhereApplesWayJoins() async throws {
+        reroutes.answers = { here, end in
+            let east = (here.lon - Grid.origin.lon) * 111_320 * cos(Grid.origin.lat * .pi / 180)
+            return [[here, Grid.spot(east + 15, 40), Grid.spot(east + 15, 0), Grid.spot(1000, 0), end]]
+        }
+        startCorner()
+        feed(line(from: (0, 0), to: (500, 0), t: 0, steps: 50))
+        feed(line(from: (510, 40), to: (700, 40), t: 51, steps: 19))
+        await settle()
+        XCTAssertEqual(reroutes.requests.count, 1)
+        XCTAssertEqual(trips.routes[0], corner, "Apple's way steps back onto the route: kept")
+        let asked = try XCTUnwrap(reroutes.requests.first)
+        let east = (asked.lon - Grid.origin.lon) * 111_320 * cos(Grid.origin.lat * .pi / 180)
+        XCTAssertLessThan(try XCTUnwrap(trips.rejoin).spot.meters(to: Grid.spot(700, 0)), 3, "Past the join: the nearest point")
+
+        feed([TripFix(spot: asked, accuracy: 5, time: Grid.start + 71)])
+        let back = try XCTUnwrap(trips.rejoin)
+        XCTAssertLessThan(back.spot.meters(to: Grid.spot(east + 15, 0)), 3, "Where Apple's way joins")
+        XCTAssertGreaterThan(back.spot.meters(to: Grid.spot(east, 0)), 10, "Not the nearest point")
+        // Along Apple's way to where it is on the route (within `RerouteRanking.onRoute`), not the 40 m straight down.
+        XCTAssertGreaterThan(back.meters, 45, "As far as Apple's way to it")
+        XCTAssertLessThanOrEqual(back.meters, 55)
+    }
+
     /// 4b. 40 m off, on a parallel street behind a barrier: Apple's way runs on beside the route and meets it only
     /// at the corner, so the pointer south would cross the barrier. Apple's way is taken.
     func testAParallelStreetBehindABarrierTakesApplesWay() async {
@@ -312,6 +347,23 @@ final class TripAutoTests: XCTestCase {
         XCTAssertEqual(reroutes.requests.count, 1)
         XCTAssertNotEqual(trips.routes[0], corner, "No pointer across the barrier")
         XCTAssertEqual(trips.routes[0]?.path[1], Grid.spot(1000, 40))
+    }
+
+    /// 4b'. A parallel street only 15 m away, with no crossing: Apple puts the rider on it and it runs on beside the
+    /// route to the corner. Near isn't joined, so Apple's way is taken, not a pointer across.
+    func testAParallelStreetFifteenMetresAwayWithNoCrossingTakesApplesWay() async {
+        reroutes.answers = { here, end in
+            let parallel = Spot(lat: Grid.spot(0, 15).lat, lon: here.lon)
+            return [[parallel, Grid.spot(1000, 15), end]]
+        }
+        startCorner()
+        feed(line(from: (0, 0), to: (500, 0), t: 0, steps: 50))
+        feed(line(from: (510, 40), to: (700, 40), t: 51, steps: 19))
+        await settle()
+        XCTAssertEqual(reroutes.requests.count, 1)
+        XCTAssertNotEqual(trips.routes[0], corner, "No routed connection back, so no pointer across")
+        XCTAssertEqual(trips.routes[0]?.path[1], Grid.spot(1000, 15))
+        XCTAssertNotEqual(trips.recovery.state, .back)
     }
 
     /// 4c. A step back is possible, but Apple's way from here is over 30 s quicker: it's taken.
@@ -326,6 +378,101 @@ final class TripAutoTests: XCTestCase {
         await settle()
         XCTAssertEqual(reroutes.requests.count, 1)
         XCTAssertNotEqual(trips.routes[0], corner, "The diagonal saves about 270 m")
+    }
+
+    /// A reroute on a skate leg tells the plan the leg's new way, timed on the same clock it was ranked on, and how much
+    /// of the old route was still ahead, so the trip is compared with the way it took.
+    func testARerouteGivesThePlanTheSkateLegsNewWay() async throws {
+        trips.ranking = { RerouteRanking(pace: SkatePace(scale: 0.8)) }
+        startCorner()
+        let asked = try XCTUnwrap(missTheLeft())
+        await settle()
+        let taken = try XCTUnwrap(trips.routes[0])
+        XCTAssertNotEqual(taken, corner)
+        let skating = try XCTUnwrap(promises.ways.last ?? nil)
+        XCTAssertEqual(skating.leg, 0)
+        XCTAssertEqual(skating.way.meters, taken.meters)
+        XCTAssertEqual(skating.way.left, 1000, accuracy: 15, "Missed the left at the corner: North St was still ahead")
+        let leg = RerouteRanking(pace: SkatePace(scale: 0.8)).leg(taken, start: asked.time)
+        XCTAssertEqual(skating.way.predicted, leg.total, accuracy: 1e-9)
+        XCTAssertEqual(skating.way.base, leg.base / 0.8 + leg.hill, accuracy: 1e-9, "Before the rider's scale, as Plan predicts")
+    }
+
+    // MARK: Apple Maps pause, shared with Plan
+
+    /// Apple documents no wait. Coast pauses a minute after a throttle, doubling while Apple keeps throttling up to
+    /// ten minutes. Requests already out count once, and an answer or a long quiet starts over.
+    func testTheMapsPauseIsAMinuteThenDoublesToTenMinutes() {
+        let pause = MapsPause(), t0 = Grid.start
+        XCTAssertTrue(pause.allows(at: t0))
+        var now = t0
+        for wait in [60.0, 120, 240, 480, 600, 600] {
+            XCTAssertEqual(pause.throttled(at: now), now + wait)
+            XCTAssertEqual(pause.throttled(at: now + 1), now + wait, "Already out when the pause began: the same throttle")
+            XCTAssertFalse(pause.allows(at: now + wait - 1))
+            now += wait
+            XCTAssertTrue(pause.allows(at: now))
+        }
+        pause.answered(asked: now - 1)
+        XCTAssertEqual(pause.throttled(at: now), now + 600, "An answer to a request sent before the pause ended says nothing")
+        now += 600
+        pause.answered(asked: now)
+        XCTAssertEqual(pause.throttled(at: now), now + 60, "An answer starts over")
+        pause.answered(asked: now)
+        XCTAssertEqual(pause.throttled(at: now + 60), now + 60 + 120, "A sibling's answer from inside the pause doesn't")
+        now += 60 + 120 + MapsPause.longest
+        XCTAssertEqual(pause.throttled(at: now), now + 60, "Ten quiet minutes past the pause start over too")
+    }
+
+    /// Plan's throttle holds a trip's reroutes: the app has one Apple Maps allowance. A pointer meanwhile, then the
+    /// request once the pause ends.
+    func testAPlanThrottleHoldsReroutesUntilThePauseEnds() async throws {
+        maps.throttled(at: Grid.start + 100)
+        startCorner()
+        XCTAssertNil(missTheLeft(), "Not during Plan's pause")
+        XCTAssertTrue(reroutes.requests.isEmpty)
+        XCTAssertEqual(trips.recovery.state, .back, "A pointer meanwhile")
+        XCTAssertEqual(trips.gate.asked, 0, "Nothing asked, nothing counted")
+        XCTAssertNil(feedUntilAsked(line(from: (1310, 0), to: (1590, 0), t: 131, steps: 28)))
+        XCTAssertNotNil(feedUntilAsked([at(1600, 0, 160)]), "Asked when the pause ends")
+        await settle()
+        XCTAssertNotEqual(trips.routes[0], corner)
+    }
+
+    /// A reroute's throttle holds Plan's requests too, for the same pause.
+    func testARerouteThrottleHoldsPlansRequests() async throws {
+        reroutes.failure = .busy
+        startCorner()
+        XCTAssertNotNil(missTheLeft())
+        await settle()
+        let landed = clock.now
+        XCTAssertFalse(maps.allows(at: landed + 59), "Plan asks nothing either")
+        XCTAssertTrue(maps.allows(at: landed + 60))
+        XCTAssertEqual(trips.gate.decide(now: landed + 59), .pointer, "The trip saves the same wait")
+    }
+
+    /// Apple throttles a reroute after the rider is already back on route: the trip no longer wants the answer, but
+    /// the pause still starts, so Plan doesn't go on asking.
+    func testAThrottleThatLandsAfterTheRiderIsBackStillPausesMaps() async throws {
+        reroutes.failure = .busy
+        startCorner()
+        let asked = try XCTUnwrap(missTheLeft())
+        feed(line(from: (1000, 10), to: (1000, 100), t: asked.time.timeIntervalSince(Grid.start) + 15, steps: 9))
+        XCTAssertEqual(trips.follower?.phase, .following)
+        XCTAssertNotEqual(trips.recovery.state, .loading, "The trip stopped waiting")
+        for _ in 0..<200 where maps.allows(at: asked.time) { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(maps.allows(at: asked.time + 59), "Plan asks nothing either")
+        XCTAssertTrue(maps.allows(at: asked.time + 60))
+    }
+
+    /// The new way is timed in the leg's planned mode, the one its check holds the ride to.
+    func testARerouteTimesTheNewWayInTheLegsMode() {
+        let way = FrozenRoute(path: Grid.path([(0, 0), (1600, 0)]), steps: [], mode: .cycling, meters: 1600, notices: [])
+        let ranking = RerouteRanking(mode: 2)
+        XCTAssertEqual(ranking.way(way, left: 0, mode: 4, start: Grid.start).predicted, ranking.leg(way, start: Grid.start, mode: 4).total)
+        XCTAssertNotEqual(ranking.way(way, left: 0, mode: 4, start: Grid.start).predicted, ranking.leg(way, start: Grid.start).total)
+        XCTAssertEqual(ranking.way(way, left: 0, mode: nil, start: Grid.start).predicted, ranking.leg(way, start: Grid.start).total,
+                       "No planned mode: the rider's")
     }
 
     /// The reroute asks Apple for alternates, as Plan does, so there is something to rank.
@@ -960,6 +1107,8 @@ final class TripAutoTests: XCTestCase {
         await settle()
         XCTAssertEqual(reroutes.requests.count, asked + 1, "Once")
         XCTAssertEqual(rides.boundaries, boundaries, "No ride starts")
+        XCTAssertEqual(promises.reroutes, 1)
+        XCTAssertNil(promises.ways.last ?? nil, "The follower never joined, so the leg's progress is unknown: only noted as rerouted")
     }
 
     func testAResumeFiveMinutesLaterReroutesFromTheNextFix() async throws {
@@ -1083,6 +1232,111 @@ final class TripAutoTests: XCTestCase {
         reopened.wakeUp()
         XCTAssertNil(reopened.ending, "The next wake leaves it running")
         XCTAssertEqual(resumed.state, .active)
+        reopened.close()
+    }
+
+    // MARK: Resume with the timetable's own runs
+
+    private typealias F = TransitFixtures
+    private let sunday: Int32 = 20261220
+
+    /// Lane A's compiled L timetable: from Bedford Av at 01:09:30, 01:21:30, 01:33:30, 01:45:30 and 01:57:30 on Sunday
+    /// 20 December 2026, each 9 min to 14 St-Union Sq. A 2 min walk to Bedford Av at 01:05 catches the 01:09:30.
+    private func timetableTrip() throws -> (trip: TripGuide, map: TransitMap) {
+        clock.now = F.at(sunday, "01:05")
+        let map = try F.laneA(["l-supplement"], at: F.at(sunday, "01:05"))
+        var query = TransitQuery(from: F.bedford, to: try F.spot(map, "L03"), date: F.at(sunday, "01:05"), skating: false, hops: false,
+                                 mph: 3, reach: 0.4)
+        query.maxRides = 1
+        let ride = try XCTUnwrap(map.find(query)?.rides.first)
+        XCTAssertEqual(ride.scheduledDeparts, F.at(sunday, "01:09:30"))
+        XCTAssertNotNil(ride.run)
+        let walk = TransitMove(from: F.bedford, to: ride.from.spot, toward: "Bedford Av", miles: 0.05, minutes: 2, walking: true)
+        let skate = TransitMove(from: ride.to.spot, to: moved(ride.to.spot, east: 300, north: 0), toward: "", miles: 300 / 1609.344, minutes: 1)
+        let option = TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [.move(walk), .ride(ride), .move(skate)], extraFares: 0))
+        return (guide(option, live: LiveTransit(schedule: map)), map)
+    }
+
+    /// Ends overdue on the 01:09:30, which was due at 01:18:30, so at 01:33:30.
+    private func overdueOnTheTimetable(_ trip: TripGuide) throws {
+        clock.now = F.at(sunday, "01:05")
+        trips.start(trip, routes: [:], navigator: .coast)
+        clock.now = F.at(sunday, "01:08")
+        trips.next()
+        XCTAssertEqual(trip.boardedRun?.departs, F.at(sunday, "01:09:30"))
+        XCTAssertEqual(try rideDeadline(trip), F.at(sunday, "01:18:30") + TripMonitor.rideGrace)
+        wake(until: F.at(sunday, "02:00"))
+        XCTAssertEqual(trips.ending?.reason, .overdue)
+        XCTAssertEqual(trips.ending?.at, F.at(sunday, "01:33:30"))
+    }
+
+    /// In memory: Resume a minute after the end drops the 01:09:30 and waits for the next run it can catch, the 01:45:30,
+    /// through the next wake and the timetable being adopted again. Its own deadline still ends it.
+    func testResumingAnOverdueTimetableRideWaitsForTheNextRun() throws {
+        let (trip, map) = try timetableTrip()
+        try overdueOnTheTimetable(trip)
+        clock.now = F.at(sunday, "01:34:30")
+        trips.resumeEnded()
+        XCTAssertEqual(trip.state, .active)
+        XCTAssertEqual(trip.boardedRun?.departs, F.at(sunday, "01:45:30"), "The next run catchable from here")
+        let due = try rideDeadline(trip)
+        XCTAssertEqual(due, F.at(sunday, "01:54:30") + TripMonitor.rideGrace)
+        clock.now += 1
+        trips.wakeUp()
+        XCTAssertNil(trips.ending, "The next wake leaves it running")
+        trip.adopt(map)
+        XCTAssertEqual(try rideDeadline(trip), due, "Adopting the timetable again doesn't bring the old run back")
+        trips.wakeUp()
+        XCTAssertNil(trips.ending)
+        wake(until: due + 60)
+        XCTAssertEqual(trips.ending?.reason, .overdue)
+        XCTAssertEqual(trips.ending?.at, due, "Its own deadline still ends it")
+    }
+
+    /// Killed after the end, then relaunched: the Resume runs before the timetable loads, and the load that follows
+    /// doesn't restore the 01:09:30. A relaunch found overdue keeps the original deadline for its first check, then
+    /// Resume and the load behave the same.
+    func testResumingAnOverdueTimetableRideAfterAKillWaitsForTheNextRun() async throws {
+        let (trip, map) = try timetableTrip()
+        try overdueOnTheTimetable(trip)
+        clock.now = F.at(sunday, "01:36")
+        var reopened = makeSession()
+        reopened.loadSchedule = { map }
+        reopened.loadResumable()
+        reopened.resume(control: rides, source: NoLiveTimes())
+        await reopened.loading?.value
+        var resumed = try XCTUnwrap(reopened.guide)
+        XCTAssertEqual(resumed.state, .active)
+        XCTAssertEqual(resumed.boardedRun?.departs, F.at(sunday, "01:45:30"))
+        XCTAssertEqual(resumed.moment(at: clock.now).rideArrival, F.at(sunday, "01:54:30"))
+        clock.now += 1
+        reopened.wakeUp()
+        XCTAssertNil(reopened.ending, "The next wake leaves it running")
+        reopened.close()
+
+        // Killed on the platform before the end: the relaunch finds it overdue at the original deadline.
+        let (other, _) = try timetableTrip()
+        trips.close()
+        trips = makeSession()
+        clock.now = F.at(sunday, "01:05")
+        trips.start(other, routes: [:], navigator: .coast)
+        clock.now = F.at(sunday, "01:08")
+        trips.next()
+        clock.now = F.at(sunday, "01:35")
+        reopened = makeSession()
+        reopened.loadSchedule = { map }
+        reopened.loadResumable()
+        reopened.resume(control: rides, source: NoLiveTimes())
+        XCTAssertEqual(reopened.ending?.reason, .overdue)
+        XCTAssertEqual(reopened.ending?.at, F.at(sunday, "01:33:30"), "The first relaunch check keeps the original deadline")
+        reopened.resumeEnded()
+        await reopened.loading?.value
+        resumed = try XCTUnwrap(reopened.guide)
+        XCTAssertEqual(resumed.state, .active)
+        XCTAssertEqual(resumed.boardedRun?.departs, F.at(sunday, "01:45:30"))
+        clock.now += 1
+        reopened.wakeUp()
+        XCTAssertNil(reopened.ending, "The next wake leaves it running")
         reopened.close()
     }
 

@@ -456,7 +456,6 @@ final class RoadQualityTests: XCTestCase {
             func routes(from: Spot, to: Spot, walking: Bool) async throws -> [PlannedRoute] {
                 [PlannedRoute(path: [from, to], miles: from.miles(to: to) * 1.3, notices: [])]
             }
-            func transitMinutes(from: Spot, to: Spot) async throws -> Double { throw PlanFailure.noRoute }
         }
         struct Rain: ForecastSource {
             func hours(at spot: Spot, around date: Date) async throws -> ([WeatherHour], WeatherCredit) {

@@ -35,7 +35,13 @@ struct PlanView: View {
     }
     private var motion: Animation? { reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.84) }
     private var isSearching: Bool { searching || !query.isEmpty }
-    private var refreshing: Bool { visible && scene == .active && model.plan != nil && trips.guide == nil }
+    private var refreshing: Bool { Self.refreshes(visible: visible, active: scene == .active, plan: model.plan != nil, guiding: trips.guide != nil) }
+
+    /// Plan fetches live times only while it is on screen with a plan, the app is in front, and no trip runs: a trip
+    /// refreshes its own (S23).
+    static func refreshes(visible: Bool, active: Bool, plan: Bool, guiding: Bool) -> Bool { visible && active && plan && !guiding }
+    /// A Coast transit card's Maps button, door to door like Apple's card.
+    static let transitHint = PlanMaps.footnote(TripOption(id: "apple", kind: .apple))
 
     var body: some View {
         GeometryReader { space in
@@ -95,8 +101,20 @@ struct PlanView: View {
         .onChange(of: model.phase) { _, phase in if phase == .planning { model.replan(current) } }
         .onChange(of: current, initial: true) { _, rider in withAnimation(motion) { model.update(rider) } }
         .onChange(of: session.board.byte(.battery), initial: true) { rememberCharge() }
-        .onChange(of: scene) { _, phase in if phase == .background { model.close() } }
-        .onAppear { visible = true }
+        .onChange(of: scene) { _, phase in
+            if phase == .background { model.close() }
+            // Back in front: live times and Apple's time now, not at the next tick (S23).
+            if Self.refreshes(visible: visible, active: phase == .active, plan: model.plan != nil, guiding: trips.guide != nil) {
+                Task { await model.reappeared() }
+            }
+        }
+        .onAppear {
+            // The first appearance has no plan yet, so this only refreshes a plan coming back into view.
+            if !visible, Self.refreshes(visible: true, active: scene == .active, plan: model.plan != nil, guiding: trips.guide != nil) {
+                Task { await model.reappeared() }
+            }
+            visible = true
+        }
         .onDisappear { visible = false; model.close() }
         .sensoryFeedback(.selection, trigger: model.selected)
         .sensoryFeedback(.selection, trigger: model.preview)
@@ -380,6 +398,7 @@ struct PlanView: View {
         let transit = plan.options.contains { $0.kind != .skate && $0.running }
         VStack(spacing: 10) {
             ForEach(plan.options) { item in
+                let paired = plan.pair != nil && (item.kind == .apple || item.id == plan.pair?.coast)
                 HStack(spacing: 8) {
                     Button { withAnimation(motion) { model.selected = item.id } } label: {
                         // The hero already says why for the selected option.
@@ -388,11 +407,17 @@ struct PlanView: View {
                                    smoothest: item.id == smoothest, transit: transit,
                                    tag: item.id == plan.best ? .recommended : item.id == plan.fastest ? .fastest : nil,
                                    note: item.id == option.id ? nil : item.id == plan.best ? plan.headline : plan.notes[item.id],
-                                   clock: model.clock)
+                                   clock: model.clock, pair: paired ? plan.pair : nil, checking: item.kind == .apple && plan.apple == .checking)
                     }
                     .buttonStyle(PressStyle()).accessibilityAddTraits(item.id == option.id ? .isSelected : [])
                     .accessibilityIdentifier("option-" + item.id)
                     quickStart(item, blocker: plan.verdicts[item.id]?.blocker, now: plan.updated)
+                }
+                // Under the lower row of the pair, after enough of Apple's wins here.
+                if model.appleUsuallyFaster, paired, item.id == (plan.pair?.appleFirst == true ? plan.pair?.coast : "apple") {
+                    Label(PlanPair.usuallyFaster, systemImage: "clock.arrow.circlepath").font(.footnote.weight(.medium))
+                        .foregroundStyle(Color.quiet).frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("appleUsuallyFaster")
                 }
             }
         }
@@ -599,6 +624,8 @@ struct PlanView: View {
                 if plan.subwayExpired { Text("Subway schedule is out of date.") }
                 if plan.busExpired { Text("Bus schedule is out of date.") }
             }
+            // What the timetable leaves out, such as a closure it can't route around.
+            ForEach(plan.dataNotes, id: \.self) { Text($0) }
             if plan.mapsBusy { Text("Apple Maps is busy, so some street routes are missing. Try again in a few minutes.") }
             // MTA terms, clause 2: say the times come through Coast's server and may lag.
             if plan.options.contains(where: \.isLive) { Text(Self.liveCredit) }
@@ -654,11 +681,14 @@ struct PlanView: View {
         HStack(spacing: 8) {
             if option.kind == .transit {
                 // Apple Maps has the full transit directions; Coast guides the whole trip and records the skating.
-                Button { handoff.openTransit(option) } label: {
+                Button {
+                    guard let origin = model.origin, let destination = model.destination else { return }
+                    handoff.openTransit(option, from: origin, to: destination)
+                } label: {
                     Image(systemName: Self.actionIcon(maps: true)).font(.title3.weight(.semibold))
                         .frame(width: 48, height: 48).background(Color.surface, in: Circle())
                 }.buttonStyle(PressStyle()).accessibilityLabel("Open Apple Maps")
-                .accessibilityHint("Opens Apple Maps with transit directions between the stations.")
+                .accessibilityHint(Self.transitHint)
             } else if option.kind != .apple, session.connected, session.active == nil, option.skateMiles > 0, !blocked {
                 Button { model.expectRide(); session.requestBoundary(.start) } label: {
                     Image(systemName: session.awaitingMileage ? "hourglass" : "record.circle").font(.title3.weight(.semibold))
@@ -738,6 +768,8 @@ struct PlanView: View {
     /// Asks who navigates, then opens the step-by-step trip. A skate leg first starts a ride through the usual ride boundary.
     private func startTrip(_ option: TripOption) {
         guard trips.guide == nil else { return }
+        // Go asks Apple again, within its 2 minute limit, so the pair is current for the trip's own check.
+        model.checkApple()
         starting = Self.tripStart(option, model: model, control: session, board: checkBoard)
     }
 

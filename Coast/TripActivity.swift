@@ -25,11 +25,14 @@ final class TripActivity {
     static let endedTime: TimeInterval = 60
 
     /// A turn goes stale after `freshFor`; anything else at the trip's deadline, the earliest time it could end on its
-    /// own (S22), when Coast will have updated it.
-    static func staleDate(_ state: TripAttributes.ContentState, at now: Date, deadline: Date?) -> Date {
+    /// own (S22), when Coast will have updated it. A live transit time goes stale no later than its feed, `liveUntil`,
+    /// in case Coast is suspended then, on a turn too, which carries the same note.
+    static func staleDate(_ state: TripAttributes.ContentState, at now: Date, deadline: Date?, liveUntil: Date? = nil) -> Date {
         let turn = now + freshFor
-        guard let deadline else { return turn }
-        return state.phase == .turn ? min(turn, deadline) : max(now + 1, deadline)
+        let live = liveUntil.map { max(now + 1, $0) }
+        if state.phase == .turn { return [deadline, live].compactMap { $0 }.reduce(turn, min) }
+        guard let deadline else { return live ?? turn }
+        return min(max(now + 1, deadline), live ?? .distantFuture)
     }
 
     private let host: any TripActivityHost
@@ -69,12 +72,13 @@ final class TripActivity {
     /// or it is about to go stale. `alert` lights the Lock Screen and the Watch for a turn ahead. Only a turn goes stale
     /// soon, so off route, paused, a leg or Maps with nothing new aren't refreshed until the deadline (Lifecycle L8).
     func update(_ state: TripAttributes.ContentState, alert: AlertConfiguration? = nil, at now: Date, lowPower: Bool = false,
-                deadline: Date? = nil) {
+                deadline: Date? = nil, liveUntil: Date? = nil) {
         guard showing else { return }
         let due = now.timeIntervalSince(sent) >= (lowPower ? 2 : 1)
         let aging = now >= staleAt - 10
-        guard alert != nil || state.phase != last?.phase || (due && (state != last || aging)) else { return }
-        let stale = Self.staleDate(state, at: now, deadline: deadline)
+        let stale = Self.staleDate(state, at: now, deadline: deadline, liveUntil: liveUntil)
+        // A sooner stale date, as when a live time's feed expires before the deadline shown, is sent too.
+        guard alert != nil || state.phase != last?.phase || (due && (state != last || aging || stale < staleAt)) else { return }
         last = state
         sent = now
         staleAt = stale

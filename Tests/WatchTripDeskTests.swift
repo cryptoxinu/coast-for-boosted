@@ -16,7 +16,7 @@ final class WatchTripDeskTests: XCTestCase {
         private(set) var ends: [Bool] = []
         private(set) var starts = 0
 
-        init(owner: WatchWorkoutOwner? = nil) { desk = WatchTripDesk(owner: owner) }
+        init(owner: WatchWorkoutOwner? = nil, next: WatchWorkoutOwner? = nil) { desk = WatchTripDesk(owner: owner, next: next) }
 
         mutating func perform(_ command: WatchTripDesk.Command) {
             switch command {
@@ -32,7 +32,9 @@ final class WatchTripDeskTests: XCTestCase {
             }
         }
 
-        mutating func phoneStart(_ now: Date) { perform(desk.phoneStart(now: now, phase: phase)) }
+        mutating func phoneStart(_ now: Date, activity: UInt? = nil) {
+            perform(desk.phoneStart(now: now, phase: phase, activity: activity))
+        }
         mutating func riderStart(_ now: Date) {
             desk.riderStart(now: now)
             starts += 1
@@ -67,7 +69,8 @@ final class WatchTripDeskTests: XCTestCase {
         /// Killed and relaunched: the saved owner comes back from disk, nothing else.
         func relaunched() throws -> WatchApp {
             let saved = try JSONDecoder().decode(WatchWorkoutOwner?.self, from: JSONEncoder().encode(desk.owner))
-            return WatchApp(owner: saved)
+            let next = try JSONDecoder().decode(WatchWorkoutOwner?.self, from: JSONEncoder().encode(desk.next))
+            return WatchApp(owner: saved, next: next)
         }
 
         /// Recovery found the workout still running.
@@ -488,6 +491,202 @@ final class WatchTripDeskTests: XCTestCase {
         XCTAssertEqual(app.ends, [false, false], "Its own end ends it")
     }
 
+    /// Coast on the Watch is killed in the seconds a start waits for the last workout to end. The waiting start is
+    /// saved with its activity, so the relaunch starts it once the old one is finished or found gone.
+    func testAStartWaitingForAnEndSurvivesAKill() throws {
+        let trip = UUID(), walking = UInt(52)
+        var app = WatchApp()
+        app.phoneStart(at)
+        app.run(at)
+        try app.receive(live(trip, 10, at: at), at)
+        try app.receive(end(trip, 20, at: at + 60), at + 60)
+        XCTAssertEqual(app.phase, .ending)
+        try app.receive(live(trip, 30, at: at + 61, attempt: 2), at + 61)
+        app.phoneStart(at + 62, activity: walking)
+        XCTAssertNotNil(app.desk.next)
+
+        // Recovery finds the old session stopped and finishes it.
+        var finished = try app.relaunched()
+        finished.phase = .ending
+        finished.finish(at + 90)
+        XCTAssertEqual(finished.starts, 1, "The waiting start goes")
+        XCTAssertEqual(finished.desk.owner?.activity, walking, "As a walk")
+        XCTAssertEqual(finished.desk.owner?.trip, trip, "Claimed by the resumed trip")
+        XCTAssertEqual(finished.desk.owner?.attempt, 2)
+
+        // Or finds nothing left to recover.
+        var gone = try app.relaunched()
+        gone.noWorkoutToRecover(at + 90)
+        XCTAssertEqual(gone.starts, 1)
+        XCTAssertEqual(gone.desk.owner?.activity, walking)
+    }
+
+    /// A saved waiting start is only good while its trip could still hold it. Opened by
+    /// hand hours later, the Watch starts nothing on its own and saves nothing to Health.
+    func testAStaleWaitingStartNeverStartsLater() throws {
+        let trip = UUID()
+        var app = WatchApp()
+        app.phoneStart(at)
+        app.run(at)
+        try app.receive(live(trip, 10, at: at), at)
+        try app.receive(end(trip, 20, at: at + 60), at + 60)
+        try app.receive(live(trip, 30, at: at + 61, attempt: 2), at + 61)
+        app.phoneStart(at + 62)
+        XCTAssertNotNil(app.desk.next)
+
+        var claimed = try app.relaunched()
+        claimed.noWorkoutToRecover(at + 61 + WatchTripDesk.quiet + 1)
+        XCTAssertEqual(claimed.starts, 0, "Its trip went quiet long ago")
+        XCTAssertNil(claimed.desk.owner)
+        XCTAssertNil(claimed.desk.next)
+
+        // A start no trip ever claimed is stale after the claim window.
+        var lone = WatchApp()
+        lone.phoneStart(at)
+        lone.run(at)
+        lone.phase = .ending
+        lone.phoneStart(at + 5)
+        XCTAssertNotNil(lone.desk.next)
+        var later = try lone.relaunched()
+        later.noWorkoutToRecover(at + 5 + WatchTripDesk.claimWindow + 1)
+        XCTAssertEqual(later.starts, 0)
+        XCTAssertNil(later.desk.owner)
+
+        // Within the window it still goes, as above.
+        var soon = try lone.relaunched()
+        soon.noWorkoutToRecover(at + 30)
+        XCTAssertEqual(soon.starts, 1)
+    }
+
+    // MARK: The Watch's answer to the phone (R3)
+
+    private func ack(_ state: WatchWorkoutAck.State, _ trip: UUID?, _ attempt: Int?, _ at: Date) -> WatchWorkoutAck {
+        WatchWorkoutAck(state: state, trip: trip, attempt: attempt, at: at)
+    }
+
+    /// The phone's start runs: the Watch says so for the trip that claimed it, once per trip and attempt.
+    func testTheWatchSaysItsTripWorkoutRuns() throws {
+        let trip = UUID()
+        var app = WatchApp()
+        try app.receive(live(trip, 1, at: at), at)
+        app.phoneStart(at + 1)
+        XCTAssertEqual(app.desk.takeAcks(), [], "Not before it runs")
+        app.run(at + 2)
+        XCTAssertEqual(app.desk.takeAcks(), [ack(.running, trip, 1, at + 2)])
+        try app.receive(live(trip, 2, at: at + 3), at + 3)
+        XCTAssertEqual(app.desk.takeAcks(), [], "Once")
+
+        // A start that runs before its trip's first packet says nothing until the trip claims it: an answer naming no
+        // trip could be another trip's.
+        var early = WatchApp()
+        early.phoneStart(at)
+        early.run(at + 1)
+        XCTAssertEqual(early.desk.takeAcks(), [], "No answer without its trip and attempt")
+        try early.receive(live(trip, 1, at: at + 2), at + 2)
+        XCTAssertEqual(early.desk.takeAcks(), [ack(.running, trip, 1, at + 2)])
+
+        // A Resume reusing the running workout is a new attempt: it hears too.
+        try early.receive(live(trip, 3, at: at + 4, attempt: 2), at + 4)
+        XCTAssertEqual(early.desk.takeAcks(), [ack(.running, trip, 2, at + 4)])
+    }
+
+    /// The phone's start couldn't run, Health refused on the Watch or the session failed: the Watch says so, so the
+    /// phone stops promising turns with the wrist down.
+    func testTheWatchSaysItsTripWorkoutCouldntStart() throws {
+        let trip = UUID()
+        var app = WatchApp()
+        try app.receive(live(trip, 1, at: at), at)
+        app.phoneStart(at + 1)
+        app.failStart(at + 2)
+        XCTAssertEqual(app.desk.takeAcks(), [ack(.refused, trip, 1, at + 2)])
+
+        var rider = WatchApp()
+        rider.riderStart(at)
+        rider.failStart(at + 1)
+        rider.riderStart(at + 2)
+        rider.run(at + 3)
+        XCTAssertEqual(rider.desk.takeAcks(), [], "The rider's own workout is nobody's business on the phone")
+    }
+
+    /// A start that fails before its trip's first packet names no trip. The refusal waits for the
+    /// first trip packet within the claim window and goes out with its trip and attempt; a new start drops it.
+    func testARefusalBeforeTheTripsPacketWaitsForItsTrip() throws {
+        let trip = UUID()
+        var app = WatchApp()
+        app.phoneStart(at)
+        app.failStart(at + 1)
+        XCTAssertEqual(app.desk.takeAcks(), [], "Nothing anonymous")
+        try app.receive(live(trip, 1, at: at + 2), at + 2)
+        XCTAssertEqual(app.desk.takeAcks(), [ack(.refused, trip, 1, at + 2)])
+        try app.receive(live(trip, 2, at: at + 3), at + 3)
+        XCTAssertEqual(app.desk.takeAcks(), [], "Once")
+
+        var late = WatchApp()
+        late.phoneStart(at)
+        late.failStart(at + 1)
+        try late.receive(live(trip, 1, at: at + 2 + WatchTripDesk.claimWindow), at + 2 + WatchTripDesk.claimWindow)
+        XCTAssertEqual(late.desk.takeAcks(), [], "Too late to be that start's trip")
+
+        var again = WatchApp()
+        again.phoneStart(at)
+        again.failStart(at + 1)
+        again.phoneStart(at + 2)
+        try again.receive(live(trip, 1, at: at + 3), at + 3)
+        XCTAssertFalse(again.desk.takeAcks().contains { $0.state == .refused }, "A new start isn't the refused one")
+    }
+
+    /// A's end comes while A's workout is still starting, then B starts and B's packet comes before
+    /// collection begins. The pending end stays A's: the session ends as it runs, B is never told it runs on it, and B
+    /// waits through A's shutdown, then starts and is told once its own session runs.
+    func testAnOldEndWhileStartingNeverEndsTheNextTrip() throws {
+        let a = UUID(), b = UUID()
+        var app = WatchApp()
+        app.phoneStart(at)
+        try app.receive(live(a, 10, at: at + 1), at + 1)
+        try app.receive(end(a, 20, at: at + 2), at + 2)
+        XCTAssertEqual(app.phase, .starting)
+        app.phoneStart(at + 3)
+        try app.receive(live(b, 1, at: at + 4), at + 4)
+        app.run(at + 5)
+        XCTAssertEqual(app.ends, [false], "A's end ends A's session as it runs")
+        XCTAssertEqual(app.desk.takeAcks(), [], "Nobody is told it runs on a session that is ending")
+        XCTAssertEqual(app.desk.next?.trip, b, "B waits through A's shutdown")
+        app.finish(at + 6)
+        XCTAssertEqual(app.starts, 2, "B gets its own session")
+        XCTAssertEqual(app.desk.owner?.trip, b)
+        app.run(at + 7)
+        XCTAssertEqual(app.desk.takeAcks(), [ack(.running, b, 1, at + 7)])
+        try app.receive(live(b, 2, at: at + 8), at + 8)
+        XCTAssertEqual(app.ends, [false], "B's session runs on")
+    }
+
+    /// A's end comes while A's workout is starting, B starts, then A's start fails. That failure is A's,
+    /// whose trip is over: it is never told to B, which starts and runs as its own.
+    func testAFailedStartOfAnEndedTripIsNeverToldToTheNextOne() throws {
+        let a = UUID(), b = UUID()
+        var app = WatchApp()
+        app.phoneStart(at)
+        try app.receive(live(a, 10, at: at + 1), at + 1)
+        try app.receive(end(a, 20, at: at + 2), at + 2)
+        app.phoneStart(at + 3)
+        try app.receive(live(b, 1, at: at + 4), at + 4)
+        app.failStart(at + 5)
+        XCTAssertEqual(app.starts, 2, "B gets its own session")
+        try app.receive(live(b, 2, at: at + 6), at + 6)
+        XCTAssertFalse(app.desk.takeAcks().contains { $0.state == .refused }, "A's failure isn't B's")
+        app.run(at + 7)
+        XCTAssertEqual(app.desk.takeAcks(), [ack(.running, b, 1, at + 7)])
+
+        // Nothing queued: the next trip's packet within the window isn't refused either.
+        var alone = WatchApp()
+        alone.phoneStart(at)
+        try alone.receive(live(a, 10, at: at + 1), at + 1)
+        try alone.receive(end(a, 20, at: at + 2), at + 2)
+        alone.failStart(at + 3)
+        try alone.receive(live(b, 1, at: at + 4), at + 4)
+        XCTAssertFalse(alone.desk.takeAcks().contains { $0.state == .refused }, "A's failure isn't B's")
+    }
+
     /// The same when the start comes before the resumed trip's first packet.
     func testAStartBeforeTheResumedTripsPacketsStillGetsTheWorkout() throws {
         let trip = UUID()
@@ -709,10 +908,13 @@ final class WatchTripDeskTests: XCTestCase {
         session.preview()
         XCTAssertFalse(session.prefs.watchLayout.tracksTrips, "Off stays off in Demo")
         session.prefs.watchLayout.tracksTrips = true
-        XCTAssertFalse(session.tracksTripWorkouts, "Demo opens no real Watch workout")
+        // The closure the app hands TripSession: nil in Demo, not Off, so a trip begun there fixes no choice.
+        let setting = session.tripWorkoutSetting
+        XCTAssertNil(setting(), "Demo opens no real Watch workout and decides nothing")
         session.disconnect()
         XCTAssertFalse(session.prefs.watchLayout.tracksTrips, "The rider's own setting after Demo")
+        XCTAssertEqual(setting(), false)
         session.prefs.watchLayout.tracksTrips = true
-        XCTAssertTrue(session.tracksTripWorkouts)
+        XCTAssertEqual(setting(), true)
     }
 }

@@ -527,9 +527,9 @@ final class PlanBundleTests: XCTestCase {
             if let failure { throw failure }
             return [PlannedRoute(path: [from, to], miles: from.miles(to: to) * 1.3, notices: [])]
         }
-        func transitMinutes(from: Spot, to: Spot) async throws -> Double {
+        func transitArrival(from: Spot, to: Spot, leaving: Date) async throws -> Date {
             if let failure { throw failure }
-            return 30
+            return leaving.addingTimeInterval(30 * 60)
         }
     }
     private struct FakeForecast: ForecastSource {
@@ -599,9 +599,16 @@ final class PlanBundleTests: XCTestCase {
         let away = try await plan(95, from: start, to: end)
         XCTAssertFalse(away.options.contains { !$0.rides.isEmpty })
         XCTAssertNil(away.options.first { $0.kind == .skate }?.quality)
+        // Offline, Coast has nothing of its own here, but transit is worth a look, so Apple's row stays, tappable and
+        // without minutes, instead of an error (S21 §3.7.2, testETAFailureNeverClearsThePlan).
+        let offline = try await plan(95, failure: .offline, from: start, to: end)
+        XCTAssertEqual(offline.options.map(\.kind), [.apple])
+        XCTAssertEqual(offline.options.first?.timeKnown, false)
+        XCTAssertNil(offline.best)
+        XCTAssertEqual(offline.notes["apple"], TransitPair.noCoastTransit)
         do {
-            _ = try await plan(95, failure: .offline, from: start, to: end)
-            XCTFail("Expected an error")
+            _ = try await plan(95, failure: .offline, from: start, to: Spot(lat: 41.302, lon: -72.921))
+            XCTFail("Too close for transit, so nothing to show")
         } catch { XCTAssertEqual(PlanFailure(error), .offline) }
         let far = try await plan(95, to: Spot(lat: 42.36, lon: -71.06))
         XCTAssertFalse(far.options.contains { $0.kind == .skate })
@@ -680,6 +687,16 @@ final class PlanScoreTests: XCTestCase {
         XCTAssertNil(TripScore.shortcut(usual, among: [usual, quick]))
         let far = option("far", [move(0.1), ride("L", "A", "B"), move(4)])
         XCTAssertNil(TripScore.shortcut(far, among: [usual, far]), "No gain, so no claim")
+    }
+
+    /// A live train the timetable can't match has no known sign, so the step names the stop to get off
+    /// rather than the planned ride's terminal.
+    func testAnUnmatchedLiveTrainNamesTheExitNotTheOldSign() throws {
+        let trip = option("q", [move(1), ride("Q", "A", "B")], live: live("gtfs-nqrw", [train("Q", [("A", 9), ("B", 20)])]))
+        let ride = try XCTUnwrap(trip.rides.first)
+        XCTAssertEqual(ride.source, .live)
+        XCTAssertEqual(ride.toward, "")
+        XCTAssertTrue(PlanStep.board(ride, now: now).hasPrefix("Board the Q to Stop B at Stop A"), PlanStep.board(ride, now: now))
     }
 
     func testLiveTimesPickTheTrainTheRiderCanCatch() throws {
@@ -864,7 +881,6 @@ final class PlanModelTests: XCTestCase {
             await gate.pass()
             return [PlannedRoute(path: [from, to], miles: from.miles(to: to) * 1.3, notices: [])]
         }
-        func transitMinutes(from: Spot, to: Spot) async throws -> Double { throw PlanFailure.noRoute }
     }
     private struct NoForecast: ForecastSource {
         func hours(at spot: Spot, around date: Date) async throws -> ([WeatherHour], WeatherCredit) { throw URLError(.notConnectedToInternet) }
@@ -1178,5 +1194,237 @@ final class PlanExposureTests: XCTestCase {
         XCTAssertEqual(plan.options.map(\.id), ["skate"], "Only the skate, kept to say why")
         XCTAssertTrue(plan.isBlocked(try XCTUnwrap(plan.options.first)))
         XCTAssertFalse(plan.options.contains { $0.kind == .walk || $0.kind == .apple }, "No walk or Apple card is made up")
+    }
+}
+
+/// Plan timing and step text on lane A's timetable fixtures.
+final class PlanScheduleTests: XCTestCase {
+    typealias F = TransitFixtures
+    typealias W = TimetableWriter
+    private let sunday: Int32 = 20261220
+    private let rider = PlanRider(mode: 2)
+    private let bryantPark = Spot(lat: 40.7536, lon: -73.9832)
+
+    private func lMap() throws -> TransitMap { try F.laneA(["l-supplement"], at: F.at(sunday, "01:35")) }
+
+    /// The router's L from Bedford Av to 14 St-Union Sq, reached by a walk of `walk` minutes, as a plan's transit way.
+    private func lTrip(_ map: TransitMap, walk minutes: Double, at now: Date) throws -> TripOption {
+        var query = TransitQuery(from: F.bedford, to: try F.spot(map, "L03"), date: now, skating: false, hops: false, mph: 3, reach: 0.4)
+        query.maxRides = 1
+        let ride = try XCTUnwrap(map.find(query)?.rides.first)
+        let access = TransitMove(from: F.bedford, to: ride.from.spot, toward: "Bedford Av", miles: minutes / 60 * TransitOptions.walkingMPH,
+                                 minutes: minutes, walking: true)
+        return TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [.move(access), .ride(ride)], extraFares: 0))
+    }
+
+    /// A live northbound L at Bedford, `late` seconds behind the timetable, in lane A's trip-key form.
+    private func train(_ bedford: String, late: Double = 60) -> LiveTrain {
+        let leaves = F.at(sunday, bedford) + late
+        return LiveTrain(route: "L", calls: [.init(stop: "L08", arrives: leaves, departs: leaves), .init(stop: "L03", arrives: leaves + 540, departs: leaves + 540)],
+                         trip: "AFA23GEN-L047-Sunday-00_\(F.key(W.seconds(bedford) - 1860, "N"))21R", start: "20261220")
+    }
+
+    /// Two buses on one line serve both stops and end at different places. A slower walk moves the ride to
+    /// the second bus, so the step names that bus's sign, and with no sign known it names the stop to get off.
+    func testANewRunBringsItsOwnSign() throws {
+        let now = Date(timeIntervalSince1970: 1_797_440_400)
+        let from = TransitStop(index: 0, id: "B1", name: "Bedford Av", spot: Spot(lat: 40.7177, lon: -73.9571), accessible: true, bus: true)
+        let to = TransitStop(index: 1, id: "B2", name: "Grand St", spot: Spot(lat: 40.7110, lon: -73.9500), accessible: true, bus: true)
+        func bus(_ minutes: Double, toward: String) -> RideDeparture {
+            RideDeparture(departs: now + minutes * 60, arrives: now + (minutes + 8) * 60, source: .scheduled, route: "B62", toward: toward,
+                          run: nil, calls: [], fetched: nil)
+        }
+        let live = LiveTransit(schedule: FixedSchedule([bus(3, toward: "Downtown Brooklyn"), bus(9, toward: "Long Island City"), bus(15, toward: "")]))
+        let ride = TransitRide(route: "B62", toward: "Downtown Brooklyn", from: from, to: to, path: [from.spot, to.spot],
+                               scheduledWait: 3, scheduled: 8, wait: 3, minutes: 8)
+        func board(walking minutes: Double) throws -> String {
+            let walk = TransitMove(from: from.spot, to: from.spot, toward: "Bedford Av", miles: minutes / 60 * 3, minutes: minutes, walking: true)
+            let option = TripOption(id: "walk/B62", kind: .transit, draft: Itinerary(steps: [.move(walk), .ride(ride)], extraFares: 0))
+            return PlanStep.board(try XCTUnwrap(option.timed(rider, mode: nil, live: live, at: now).rides.first), now: now)
+        }
+        let first = try board(walking: 2), second = try board(walking: 6), unsigned = try board(walking: 12)
+        XCTAssertTrue(first.hasPrefix("Board the B62 toward Downtown Brooklyn at Bedford Av"), first)
+        XCTAssertTrue(second.hasPrefix("Board the B62 toward Long Island City at Bedford Av"), second)
+        XCTAssertTrue(unsigned.hasPrefix("Board the B62 to Grand St at Bedford Av"), unsigned)
+    }
+
+    func testSlowerStreetLegCatchesTheNextRun() throws {
+        let map = try lMap(), live = LiveTransit(schedule: map), start = F.at(sunday, "01:35")
+        let first = try XCTUnwrap(try lTrip(map, walk: 2, at: start).timed(rider, mode: nil, live: live, at: start).rides.first)
+        let caught = try XCTUnwrap(first.scheduledDeparts)
+        // Leave so that a 2 minute walk reaches the platform 2 minutes before that run.
+        let now = start + (first.wait - 2) * 60
+        let quick = try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: live, at: now)
+        XCTAssertEqual(quick.rides.first?.scheduledDeparts, caught)
+        // Apple's street route makes the walk 4 minutes longer: that run has gone, so the ride takes the next one.
+        let slower = try lTrip(map, walk: 6, at: now).timed(rider, mode: nil, live: live, at: now)
+        let ride = try XCTUnwrap(slower.rides.first)
+        XCTAssertEqual(ride.scheduledDeparts, caught + 12 * 60, "The next scheduled run, 12 minutes later")
+        XCTAssertNil(ride.departs, "A timetable time is never a live one")
+        XCTAssertEqual(ride.source, .scheduled)
+        XCTAssertEqual(ride.wait, 10, accuracy: 0.01)
+        XCTAssertEqual(slower.minutes - quick.minutes, 12, accuracy: 0.01, "4 more minutes of walking cost the 12 minute gap")
+    }
+
+    func testScheduledTimesNeverLightTheLiveBadge() throws {
+        let map = try lMap(), now = F.at(sunday, "01:35")
+        let scheduled = try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: LiveTransit(schedule: map), at: now)
+        let ride = try XCTUnwrap(scheduled.rides.first)
+        XCTAssertNotNil(ride.scheduledDeparts)
+        XCTAssertNil(ride.departs)
+        XCTAssertFalse(scheduled.isLive)
+        XCTAssertNil(OptionCard.liveMark(scheduled, at: now))
+        XCTAssertEqual(PlanStep.source(ride, now: now), "Scheduled")
+
+        // An alert on a scheduled ride is never "running live".
+        var alerted = LiveTransit(schedule: map)
+        alerted.set([ServiceAlert(routes: ["L"], header: "L trains are delayed", kind: "Delays")], fetched: now)
+        let delayed = try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: alerted, at: now)
+        XCTAssertEqual(delayed.impacts.first?.live, false)
+    }
+
+    func testLiveTimesSayTheirAgeAndScheduledAfterFiveMinutes() throws {
+        let map = try lMap(), now = F.at(sunday, "01:35")
+        var live = LiveTransit(schedule: map)
+        live.set(SubwayFeed(updated: now, trains: [train("01:45:30")]), for: "gtfs-l")
+        let option = try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: live, at: now)
+        let ride = try XCTUnwrap(option.rides.first)
+        XCTAssertEqual(ride.source, .live)
+        XCTAssertEqual(ride.departs, F.at(sunday, "01:45:30") + 60)
+        XCTAssertTrue(option.isLive)
+        XCTAssertEqual(PlanStep.source(ride, now: now), "Live")
+        XCTAssertEqual(PlanStep.source(ride, now: now + 190), "Live · 3 min ago")
+        XCTAssertEqual(OptionCard.liveMark(option, at: now + 299), "Live")
+        XCTAssertEqual(PlanStep.source(ride, now: now + 301), "Scheduled", "Over 5 minutes old is never called live")
+        XCTAssertNil(OptionCard.liveMark(option, at: now + 301))
+        // At exactly 5 minutes, as the guide and the feed itself count it, it is no longer live.
+        let expiry = now + LiveTransit.staleAfter
+        XCTAssertEqual(PlanStep.source(ride, now: expiry), "Scheduled", "Expired at 300 s, as in the guide")
+        XCTAssertNil(OptionCard.liveMark(option, at: expiry))
+        XCTAssertNotNil(TripTiming.age(RideDeparture(departs: ride.departs!, arrives: ride.departs! + 540, source: .live, route: "L", toward: "",
+                                                     run: nil, calls: [], fetched: now), now: expiry), "The guide's own rule")
+        // "Scheduled" goes with the run's own timetable time, never the old prediction.
+        func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
+        XCTAssertEqual(ride.scheduledDeparts, F.at(sunday, "01:45:30"), "The same run, so its timetable time is known")
+        XCTAssertEqual(PlanStep.board(ride, now: now), "Board the L toward \(ride.toward) at Bedford Av · \(time(F.at(sunday, "01:46:30")))")
+        XCTAssertEqual(PlanStep.board(ride, now: now + 301), "Board the L toward \(ride.toward) at Bedford Av · \(time(F.at(sunday, "01:45:30")))")
+
+        // A train the timetable doesn't have: its last prediction, as an estimate with its age.
+        var added = LiveTransit(schedule: map)
+        let extra = LiveTrain(route: "L", calls: [.init(stop: "L08", arrives: F.at(sunday, "01:41"), departs: F.at(sunday, "01:41")),
+                                                  .init(stop: "L03", arrives: F.at(sunday, "01:50"), departs: F.at(sunday, "01:50"))],
+                              trip: "AFA23GEN-L047-Sunday-00_999999_L..N21R", start: "20261220")
+        added.set(SubwayFeed(updated: now, trains: [extra]), for: "gtfs-l")
+        let unknown = try XCTUnwrap(try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: added, at: now).rides.first)
+        XCTAssertEqual(unknown.departs, F.at(sunday, "01:41"))
+        XCTAssertNil(unknown.scheduledDeparts, "No timetable counterpart")
+        XCTAssertEqual(PlanStep.source(unknown, now: now + 360), "Last seen 6 min ago")
+        // Its sign is unknown too, so the step names the stop to get off.
+        XCTAssertEqual(PlanStep.board(unknown, now: now + 360), "Board the L to 14 St-Union Sq at Bedford Av · about \(time(F.at(sunday, "01:41")))")
+    }
+
+    func testStepsNameTheBoardingAndTheStopToGetOff() throws {
+        let map = try lMap(), now = F.at(sunday, "01:35")
+        let option = try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: LiveTransit(schedule: map), at: now)
+        let ride = try XCTUnwrap(option.rides.first)
+        let time = try XCTUnwrap(ride.scheduledDeparts).formatted(date: .omitted, time: .shortened)
+        XCTAssertEqual(PlanStep.board(ride, now: now), "Board the L toward \(ride.toward) at Bedford Av · \(time)")
+        XCTAssertEqual(PlanStep.getOff(ride), "Get off at 14 St-Union Sq · 3 stops")
+        XCTAssertFalse(ride.toward.isEmpty)
+        // Without the timetable in LiveTransit, the search's run is named only while the re-timed trip still catches
+        // it. Missed, the step names no time and the ride is an estimate.
+        let unknown = try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: LiveTransit(), at: now)
+        XCTAssertEqual(try XCTUnwrap(unknown.rides.first).timetableDeparts, ride.scheduledDeparts)
+        let late = try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: LiveTransit(), at: now + 3600)
+        let plain = try XCTUnwrap(late.rides.first)
+        XCTAssertTrue(late.estimated)
+        XCTAssertEqual(PlanStep.board(plain, now: now), "Board the L toward \(plain.toward) at Bedford Av")
+        XCTAssertNil(PlanStep.source(plain, now: now))
+    }
+
+    func testNotRunningLineAddsOneBanQuery() throws {
+        let map = try lMap(), now = F.at(sunday, "01:35")
+        // The feed cancels the night's last two L runs, so no L leaves Bedford Av for the rider.
+        var live = LiveTransit(schedule: map)
+        let cancelled = ["01:45:30", "01:57:30"].map { train($0, late: 0) }
+        live.set(SubwayFeed(updated: now, trains: [], cancelled: cancelled), for: "gtfs-l")
+        let stopped = try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: live, at: now)
+        XCTAssertFalse(stopped.running)
+        XCTAssertEqual(stopped.stopped, ["L"])
+        XCTAssertEqual(TransitOptions.extraBan([stopped], after: []), ["L"], "One more search, without the L")
+        XCTAssertNil(TransitOptions.extraBan([stopped], after: [["L"]]), "Never twice for the same lines")
+        XCTAssertNil(TransitOptions.extraBan([try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: LiveTransit(schedule: map), at: now)],
+                                             after: []), "Running lines ask for nothing more")
+        let extra = TransitOptions.banning(["L"], map, from: F.bedford, to: F.unionSquare, at: now, skateMPH: 10)
+        XCTAssertFalse(extra.contains { $0.draft.rides.contains { $0.line == "L" } }, "The extra search has no L")
+
+        // A suspension where the rider would ride asks the same.
+        var suspended = LiveTransit(schedule: map)
+        suspended.set([ServiceAlert(routes: ["L"], header: "No L trains between Bedford Av and 8 Av", kind: "Suspended",
+                                    stops: ["L08"])], fetched: now)
+        let off = try lTrip(map, walk: 2, at: now).timed(rider, mode: nil, live: suspended, at: now)
+        XCTAssertEqual(off.impacts.first?.kind, .suspended)
+        XCTAssertEqual(TransitOptions.extraBan([off], after: []), ["L"])
+    }
+
+    /// §3.7.1 item 7: the timetable's own notes reach the plan, which shows them under the options.
+    func testTimetableNotesReachThePlan() async throws {
+        let date = F.at(20261227, "01:35")
+        let map = try F.laneA(["l-supplement"], at: date)
+        XCTAssertFalse(map.notes.isEmpty, "Compiled more than 72 hours before")
+        var planner = TripPlanner(routes: StraightRoutes(), forecast: NoWeather(), live: NoLiveTimes())
+        planner.maps = MapsPause()
+        let data = PlanData(streets: nil, terrain: nil, transit: map, subwayExpired: false, busExpired: true)
+        let plan = try await planner.plan(from: F.bedford, to: F.unionSquare, rider: rider, data: data, at: date)
+        XCTAssertEqual(plan.dataNotes, map.notes)
+        XCTAssertTrue(plan.busExpired)
+    }
+
+    private struct StraightRoutes: RouteSource {
+        func routes(from: Spot, to: Spot, walking: Bool) async throws -> [PlannedRoute] {
+            [PlannedRoute(path: [from, to], miles: from.miles(to: to) * 1.3, notices: [])]
+        }
+    }
+    private struct NoWeather: ForecastSource {
+        func hours(at spot: Spot, around date: Date) async throws -> ([WeatherHour], WeatherCredit) { throw URLError(.notConnectedToInternet) }
+    }
+
+    func testShortcutAndFastestStillWork() throws {
+        let date = F.at(20261217, "12:00")
+        let map = try F.laneA(["nyc-20261217-subway", "nyc-20261217-bus"], at: date), live = LiveTransit(schedule: map)
+        let found = TransitOptions.search(map, from: F.bedford, to: bryantPark, at: date, skateMPH: 10)
+        let timed = found.options.map { $0.timed(rider, mode: nil, live: live, at: date) }
+        XCTAssertFalse(timed.isEmpty)
+        XCTAssertTrue(timed.allSatisfy { !$0.isLive }, "Slice data is scheduled")
+        var plan = TripPlan(detailed: found.options + [TripOption(id: "apple", kind: .apple)], compared: [],
+                            window: TripWindow(hours: [], start: F.bedford, end: bryantPark, estimate: 1800),
+                            credit: nil, created: date, subwayExpired: false, busExpired: false)
+        // Asked from the plan's leave time, as checkApple does: a verdict needs both from the same time.
+        (plan.apple, plan.appleAsked) = (.known(minutes: 5), date)
+        plan.update(rider, mode: nil, live: live, at: date)
+        let best = try XCTUnwrap(plan.recommended)
+        XCTAssertEqual(best.kind, .transit)
+        // Apple sits on top of Coast's quickest transit way, which it is compared with.
+        let pair = try XCTUnwrap(plan.pair)
+        let appleAt = try XCTUnwrap(plan.options.firstIndex { $0.kind == .apple })
+        XCTAssertTrue(pair.appleFirst, "Apple 5 minutes is Faster, but never Recommended or Fastest")
+        XCTAssertEqual(plan.options[appleAt + 1].id, pair.coast)
+        if let id = plan.fastest {
+            let fastest = try XCTUnwrap(plan.options.first { $0.id == id })
+            XCTAssertNotEqual(fastest.kind, .apple)
+            XCTAssertGreaterThanOrEqual(Int(best.minutes.rounded()) - Int(fastest.minutes.rounded()), 2)
+        }
+        let shortcuts = plan.options.compactMap { plan.shortcut($0) }
+        for text in shortcuts { XCTAssertTrue(text.hasPrefix("Skip the ") || text.hasPrefix("Skate between trains"), text) }
+        // The router skates from the L instead of changing to the 4, from another station, so the usual way and the
+        // skip don't share a first stop here. Skipping the 4 from the usual trip's own Union Square stop still reads.
+        let usual = try XCTUnwrap(timed.first { $0.draft.rides.map(\.line) == ["L", "4"] && $0.id.hasPrefix("skate/") })
+        let first = try XCTUnwrap(usual.draft.rides.first)
+        let skate = TransitMove(from: first.to.spot, to: bryantPark, toward: "", miles: first.to.spot.miles(to: bryantPark) * 1.3, minutes: 0)
+        let skip = TripOption(id: "skip", kind: .transit, draft: Itinerary(steps: Array(usual.draft.steps.prefix { step in
+            if case .ride = step { false } else { true } }) + [.ride(first), .move(skate)], extraFares: 0)).timed(rider, mode: nil, live: live, at: date)
+        let saved = Int(usual.minutes - skip.minutes)
+        XCTAssertGreaterThanOrEqual(saved, 2, "Skating from Union Square beats waiting for the 4")
+        XCTAssertEqual(TripScore.shortcut(skip, among: [usual, skip]), "Skip the 4. Skate from 14 St-Union Sq and save \(saved) min.")
     }
 }

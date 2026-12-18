@@ -146,7 +146,8 @@ struct WatchRideLink: Equatable, Sendable {
         }
         linkedRide = nil
         linkedAt = nil
-        guard let ride, ride != handledRide, packet.dashboard.startsWithPhoneRide, foreground,
+        // A ride whose trip said no workout is never joined.
+        guard let ride, ride != handledRide, packet.dashboard.startsWithPhoneRide, packet.rideWorkout != false, foreground,
               (0..<Self.joinWindow).contains(now.timeIntervalSince(ride)) else { return .none }
         handledRide = ride
         return .startWorkout
@@ -177,6 +178,11 @@ struct WatchAutoStart: Equatable, Sendable {
 
     mutating func watchRequestedStart(at time: Date) {
         watchRequestAt = time
+    }
+
+    /// Whether this packet's ride opens the Watch workout from the phone. Never for a ride whose trip said no workout.
+    mutating func launches(for packet: WatchPacket, at now: Date) -> Bool {
+        observe(rideStart: packet.rideStart, enabled: packet.dashboard.startsWithPhoneRide && packet.rideWorkout != false, at: now)
     }
 
     mutating func observe(rideStart: Date?, enabled: Bool, at now: Date) -> Bool {

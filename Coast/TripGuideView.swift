@@ -9,12 +9,10 @@ struct TripGuideView: View {
     let close: () -> Void
     @State private var confirmEnd = false
     @Environment(TripSession.self) private var trips
-    @Environment(\.scenePhase) private var scene
     @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var prefs: Preferences { session.prefs }
-    private var refreshes: Bool { guide.state == .active && scene == .active && guide.hasLiveSource && guide.ridesAhead }
     /// The map and turn banner, while a street leg has its accepted route.
     private var follows: Bool { guide.state == .active && guide.leg.kind != .ride && trips.followed != nil }
 
@@ -65,17 +63,13 @@ struct TripGuideView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .task(id: refreshes) {
-            // The plan's times are fresh when the trip starts, so wait before the first refresh.
-            while refreshes, !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(guide.refreshDelay))
-                guard refreshes, !Task.isCancelled else { return }
-                await guide.refresh()
-            }
-        }
-        .sensoryFeedback(.selection, trigger: guide.index)
+        // Live times refresh in the trip session, on screen or not, until the rider gets off (S23).
+        // Not while Maps has the rest of the trip: its way may not be Coast's legs.
+        .sensoryFeedback(.selection, trigger: guide.index) { _, _ in !trips.restInMaps }
         // Steps that move on by location, with the phone in a pocket, are spoken too.
-        .onChange(of: guide.index) { if guide.state == .active { AccessibilityNotification.Announcement(Self.stepAnnouncement(guide)).post() } }
+        .onChange(of: guide.index) {
+            if guide.state == .active, !trips.restInMaps { AccessibilityNotification.Announcement(Self.stepAnnouncement(guide)).post() }
+        }
         // A failed handoff to Maps is heard wherever it shows: banner, step card or missed-connection card.
         .onChange(of: trips.problem) { _, problem in if let problem { AccessibilityNotification.Announcement(problem).post() } }
         // The trip session gives the arrival and Trip ended haptics, on screen or not (S22).
@@ -118,20 +112,20 @@ struct TripGuideView: View {
                     Text(leg.title).font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
                 }
             }.accessibilityElement(children: .combine)
-            if let ride = leg.ride {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Get off at \(ride.to.name)").font(.headline)
-                    Text([ride.stopCount, "about \(Int(ride.minutes.rounded())) min"].compactMap { $0 }.joined(separator: ", "))
-                        .foregroundStyle(Color.quiet)
-                }.accessibilityElement(children: .combine)
+            if trips.restInMaps {
+                // Coast's own train times stopped with the handoff: none shown as if current.
+                Text(trips.state.text).font(.headline).foregroundStyle(Color.quiet)
+            } else if let ride = leg.ride {
+                onBoard(leg, ride, now)
             } else {
                 Text(remaining(leg, now)).font(.headline).monospacedDigit().foregroundStyle(Color.quiet)
             }
-            if let next = guide.nextRide, leg.kind != .ride, let board = guide.board(for: next, now: now), let ride = guide.legs[next].ride {
+            if !trips.restInMaps, let next = guide.nextRide, let board = guide.board(for: next, now: now), let ride = guide.legs[next].ride {
                 countdown(ride, board, reaching: guide.reaching(next, now: now), now: now)
             }
-            let missed = guide.missed(now: now)
-            if let missed { missedConnection(missed) }
+            let missed = guide.missedRun.flatMap { guide.legs[$0.leg].ride }
+            if let missed { missedConnection(missed, now: now) }
+            if let saves = trips.appleFaster { appleFaster(saves) }
             rideStatus
             if let problem = Self.stepProblem(trips, follows: follows, missed: missed != nil) {
                 Label(problem, systemImage: "exclamationmark.triangle.fill").font(.subheadline).foregroundStyle(.yellow)
@@ -151,32 +145,87 @@ struct TripGuideView: View {
         return "\(prefs.number(miles)) \(prefs.unit), about \(max(1, Int(minutes.rounded()))) min"
     }
 
+    /// The train or bus the rider is on or waiting for: where to get off, and when it leaves or arrives, with the
+    /// source of that time in words.
+    private func onBoard(_ leg: TripLeg, _ ride: TransitRide, _ now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let getOff = leg.getOff { Text(getOff).font(.headline).fixedSize(horizontal: false, vertical: true) }
+            // Never a guess: only with the timetable's stop count and stops actually passed.
+            if let stops = ride.stops, trips.stopsPassed > 0, case let left = max(0, stops - trips.stopsPassed) {
+                Text("\(left) stop\(left == 1 ? "" : "s") left").foregroundStyle(Color.quiet)
+            }
+            if let run = guide.shownArrival(now: now) {
+                let times = Self.rideTimes(run, now: now)
+                Text(times.text).font(.subheadline).monospacedDigit().foregroundStyle(Color.quiet)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(times.spoken)
+            } else {
+                // The run it had was ruled out and none can be caught after it: no time to board by.
+                Text("No times known").font(.subheadline).foregroundStyle(Color.quiet)
+            }
+        }
+        // One element for VoiceOver, so the identifier sits on it: a child's is not exposed.
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("tripOnBoard")
+    }
+
+    /// "Leaves 1:45 AM · scheduled" before the doors close, then "Arrive 2:15 AM · live, 2 min ago", or "Arrive about
+    /// 2:15 AM · last seen 6 min ago" once the live time is too old to call live.
+    static func rideTimes(_ run: RideDeparture, now: Date) -> (text: String, spoken: String) {
+        if now < run.departs { return ("Leaves " + TripTiming.line(run, now: now), TripTiming.spoken(run, now: now)) }
+        let time = run.arrives.formatted(date: .omitted, time: .shortened)
+        if let age = TripTiming.age(run, now: now) {
+            return ("Arrive about \(time) · last seen \(age) min ago", "Arrives about \(time), estimate last seen \(age) minutes ago")
+        }
+        switch TripTiming.shownSource(run, now: now) {
+        case .live?:
+            let age = run.fetched.map { now.timeIntervalSince($0) } ?? 0
+            let aged = age >= TripTiming.showAgeAfter
+            let words = aged ? "live · \(Int(age / 60)) min ago" : "live"
+            return ("Arrive \(time) · \(words)", "Arrives \(time), live time" + (aged ? " from \(Int(age / 60)) minutes ago" : ""))
+        case .liveBoarding?: return ("Arrive \(time) · arrival scheduled", "Arrives \(time), scheduled time")
+        case .scheduled?, nil: return ("Arrive \(time) · scheduled", "Arrives \(time), scheduled time")
+        }
+    }
+
     private func countdown(_ ride: TransitRide, _ board: TripTiming.Board, reaching: Date, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                LineBadge(ride: ride, size: 24)
-                Text(Self.departures(board, ride: ride, now: now) ?? "No live times").font(.headline).monospacedDigit()
-                Spacer(minLength: 0)
-                if board.live { LiveMark() } else { ScheduledMark() }
+        // At accessibility sizes the Live or Scheduled mark goes on its own line instead of splitting words.
+        let large = typeSize.isAccessibilitySize
+        let row = large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+        return VStack(alignment: .leading, spacing: 6) {
+            row {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    LineBadge(ride: ride, size: 24)
+                    Text(Self.departures(board, ride: ride, now: now) ?? "No times known").font(.headline).monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !large { Spacer(minLength: 0) }
+                SourceMark(source: board.mark(now: now))
+            }
+            if board.departures.count > 1 {
+                Text("Then " + board.departures.dropFirst().map { $0.departs.formatted(date: .omitted, time: .shortened) }.formatted(.list(type: .and)))
+                    .font(.footnote).monospacedDigit().foregroundStyle(Color.quiet)
             }
             Text("You’ll reach the \(ride.bus ? "stop" : "platform") about \(reaching.formatted(date: .omitted, time: .shortened)).")
                 .font(.footnote).foregroundStyle(Color.quiet)
         }
         .padding(12).background(Color.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(Self.spokenCountdown(board, ride: ride, reaching: reaching, now: now))
         .accessibilityIdentifier("tripCountdown")
     }
 
     /// One tap to Apple Maps for the rest of the trip, the same handoff as any leg's. Guidance stays here, "Follow in
-    /// Coast" brings the turns back, and a recording ride keeps going.
-    private func missedConnection(_ ride: TransitRide) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(Self.missedText(ride, aim: guide.aim), systemImage: "exclamationmark.triangle.fill")
+    /// Coast" brings the turns back, and a recording ride keeps going. With a next run within 30 min, it says when.
+    private func missedConnection(_ ride: TransitRide, now: Date) -> some View {
+        let text = Self.missedText(ride, aim: guide.missedRun, next: guide.nextRun, now: now)
+        return VStack(alignment: .leading, spacing: 8) {
+            Label(text, systemImage: "exclamationmark.triangle.fill")
                 .font(.subheadline.weight(.semibold)).foregroundStyle(.yellow).fixedSize(horizontal: false, vertical: true)
             Button {
                 Task { await trips.recoverMissed(opener: SystemMapsOpener()) }
             } label: {
-                Label("Open in Maps", systemImage: "map.fill").font(.headline).frame(maxWidth: .infinity, minHeight: 48)
+                Label("Rest of trip in Apple Maps", systemImage: "map.fill").font(.headline).frame(maxWidth: .infinity, minHeight: 48)
                     .background(Color.white.opacity(0.12), in: Capsule())
             }
             .buttonStyle(PressStyle()).accessibilityIdentifier("tripRecover")
@@ -185,17 +234,42 @@ struct TripGuideView: View {
         }
         .accessibilityIdentifier("tripMissed")
         // It appears mid-trip, so VoiceOver hears it without having to find it.
-        .onAppear { AccessibilityNotification.Announcement(Self.missedText(ride, aim: guide.aim)).post() }
+        .onAppear { AccessibilityNotification.Announcement(text).post() }
     }
 
-    /// "The 3:05 PM L has left."
-    static func missedText(_ ride: TransitRide, aim: TripGuide.Aim?) -> String {
+    /// "The 3:05 PM L has left. Next L 3:17 PM · scheduled."
+    static func missedText(_ ride: TransitRide, aim: TripGuide.Aim?, next: RideDeparture? = nil, now: Date = .now) -> String {
         let time = aim.map { " " + $0.departs.formatted(date: .omitted, time: .shortened) } ?? ""
-        return "The\(time) \(ride.line) has left."
+        let then = next.map { " Next \(ride.line) \(TripTiming.line($0, now: now))." } ?? ""
+        return "The\(time) \(ride.line) has left." + then
     }
 
-    /// A failed handoff to Maps, in the step card when neither the turn banner nor the missed-connection card says it
-    /// (Release20-Screens M1).
+    /// Before boarding, Apple Maps' transit time from here beats Coast's by 5 min or more: one tap, never automatic.
+    private func appleFaster(_ minutes: Int) -> some View {
+        Button {
+            Task { await trips.openAppleTransit(opener: SystemMapsOpener()) }
+        } label: {
+            Label(Self.appleText(minutes), systemImage: "map.fill").font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading).padding(.horizontal, 12)
+                .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .buttonStyle(PressStyle()).accessibilityIdentifier("tripAppleFaster")
+        .accessibilityHint("Opens Apple Maps with transit directions from here. Coast keeps the trip.")
+    }
+
+    /// Another way as VoiceOver reads it, in one element: "Walk, L train. L. Leaves 1:45 AM, live time, in 12 minutes.
+    /// 32 minutes".
+    static func otherWayLabel(_ option: TripOption, first: (ride: TransitRide, board: TripTiming.Board, leaveBy: Date?)?, now: Date) -> String {
+        let lines = option.rides.map { $0.bus ? "\($0.line) bus" : "\($0.line) train" }
+        let way = ([option.skateMiles > 0 ? "Skate" : "Walk"] + (lines.isEmpty ? [] : [lines.formatted(.list(type: .and))])).joined(separator: ", ")
+        let times = first.map { spokenDepartures($0.board, ride: $0.ride, now: now) }
+        return [way, times, "\(Int(option.minutes.rounded())) minutes"].compactMap { $0 }.joined(separator: ". ")
+    }
+
+    static func appleText(_ minutes: Int) -> String { "Apple Maps now \(minutes) min faster · Open in Maps" }
+
+    /// A failed handoff to Maps, in the step card when neither the turn banner nor the missed-connection card says it.
     static func stepProblem(_ trips: TripSession, follows: Bool, missed: Bool) -> String? {
         follows || missed ? nil : trips.problem
     }
@@ -205,15 +279,31 @@ struct TripGuideView: View {
         large ? height * 0.55 : max(260, height * 0.42)
     }
 
+    /// On a ride, the stop to get off at is said too: with the phone in a pocket, the title alone leaves it out.
     static func stepAnnouncement(_ guide: TripGuide) -> String {
-        "Step \(guide.index + 1) of \(guide.legs.count). \(guide.leg.title)"
+        let step = "Step \(guide.index + 1) of \(guide.legs.count). \(guide.leg.title)"
+        guard let ride = guide.leg.ride else { return step }
+        return step + ". Get off at \(ride.to.name)" + (ride.stopCount.map { ", \($0)" } ?? "") + "."
     }
 
-    /// "Next in 2, 9, 15 min" live, or the timetable run while it can be caught. Nil when there is neither.
+    /// "1:45 AM · live, in 6 min", or "1:45 AM · scheduled" from the timetable. Nil with neither: no frequency is made
+    /// up from one wait.
     static func departures(_ board: TripTiming.Board, ride: TransitRide, now: Date) -> String? {
-        guard board.live else { return board.timetable.map { "Timetable: leaves \($0.formatted(date: .omitted, time: .shortened))" } }
-        let minutes = board.departures.map { max(0, Int(($0.timeIntervalSince(now) / 60).rounded(.down))) }
-        return "Next in " + minutes.map(String.init).joined(separator: ", ") + " min"
+        board.departures.first.map { TripTiming.line($0, now: now) }
+    }
+
+    static func spokenDepartures(_ board: TripTiming.Board, ride: TransitRide, now: Date) -> String {
+        guard let first = board.departures.first else { return "\(ride.line), no times known" }
+        return "\(ride.line). " + TripTiming.spoken(first, now: now)
+    }
+
+    /// Everything the countdown card shows, for VoiceOver: the first time, the later runs and the platform time.
+    static func spokenCountdown(_ board: TripTiming.Board, ride: TransitRide, reaching: Date, now: Date) -> String {
+        let later = board.departures.dropFirst().map { $0.departs.formatted(date: .omitted, time: .shortened) }
+        return [spokenDepartures(board, ride: ride, now: now),
+                later.isEmpty ? nil : "Then " + later.formatted(.list(type: .and)),
+                "You’ll reach the \(ride.bus ? "stop" : "platform") about \(reaching.formatted(date: .omitted, time: .shortened))."]
+            .compactMap { $0 }.joined(separator: ". ")
     }
 
     @ViewBuilder private var rideStatus: some View {
@@ -364,27 +454,37 @@ struct TripGuideView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Other ways").font(.headline)
             ForEach(guide.alternatives) { other in
+                let first = TripTiming.plan(other, live: guide.live, now: now)
+                // At accessibility sizes the lines, the first time with its source and the minutes stack, so none is cut
+                // off.
+                let large = typeSize.isAccessibilitySize
+                let row = large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(HStackLayout(spacing: 8))
                 Button { trips.choose(other, routes: other.followRoutes) } label: {
-                    HStack(spacing: 8) {
-                        // Two ways can share lines and differ only in skating or walking to them.
-                        Image(systemName: other.skateMiles > 0 ? "skateboard.fill" : "figure.walk").font(.footnote.weight(.bold))
-                            .foregroundStyle(other.skateMiles > 0 ? Color.ember : .white)
-                            .accessibilityLabel(other.skateMiles > 0 ? "Skate" : "Walk")
-                        ForEach(Array(other.rides.enumerated()), id: \.offset) { _, ride in LineBadge(ride: ride, size: 22) }
-                        if let first = TripTiming.plan(other, live: guide.live, now: now),
-                           let times = Self.departures(first.board, ride: first.ride, now: now) {
-                            Text(times)
-                                .font(.footnote).foregroundStyle(Color.quiet).lineLimit(1)
+                    row {
+                        WrappingRow(spacing: 8) {
+                            // Two ways can share lines and differ only in skating or walking to them.
+                            Image(systemName: other.skateMiles > 0 ? "skateboard.fill" : "figure.walk").font(.footnote.weight(.bold))
+                                .foregroundStyle(other.skateMiles > 0 ? Color.ember : .white)
+                            ForEach(Array(other.rides.enumerated()), id: \.offset) { _, ride in LineBadge(ride: ride, size: 22) }
                         }
-                        Spacer(minLength: 4)
+                        .fixedSize(horizontal: !large, vertical: true)
+                        if let first, let times = Self.departures(first.board, ride: first.ride, now: now) {
+                            Text(times).font(.footnote).foregroundStyle(Color.quiet).monospacedDigit()
+                                .lineLimit(large ? nil : 1).fixedSize(horizontal: false, vertical: large)
+                        }
+                        if !large { Spacer(minLength: 4) }
                         Text("\(Int(other.minutes.rounded())) min").font(.subheadline.weight(.semibold)).monospacedDigit()
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12).frame(minHeight: 48)
                     .background(Color.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PressStyle())
+                // One element: the way, its lines, the first time with its source and the minutes.
+                .accessibilityLabel(Self.otherWayLabel(other, first: first, now: now))
                 .accessibilityHint("Switches the trip to this way")
+                .accessibilityIdentifier("tripOtherWay")
             }
         }
     }
@@ -453,6 +553,19 @@ struct ScheduledMark: View {
     }
 }
 
+/// Live or Scheduled beside a time, from that time's own source. Nothing beside no time.
+struct SourceMark: View {
+    let source: TimeSource?
+
+    var body: some View {
+        switch source {
+        case .live?, .liveBoarding?: LiveMark()
+        case .scheduled?: ScheduledMark()
+        case nil: EmptyView()
+        }
+    }
+}
+
 /// The next departures for the selected option, under the plan's headline.
 struct TripDepartureLine: View {
     let option: TripOption
@@ -469,11 +582,11 @@ struct TripDepartureLine: View {
                 row {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         LineBadge(ride: first.ride, size: 22)
-                        Text(text(first, now: now)).font(.subheadline.weight(.semibold)).monospacedDigit()
+                        Text(Self.text(first, now: now)).font(.subheadline.weight(.semibold)).monospacedDigit()
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
-                    if first.board.live { LiveMark() } else { ScheduledMark() }
+                    SourceMark(source: first.board.mark(now: now))
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("tripDepartures")
@@ -481,12 +594,12 @@ struct TripDepartureLine: View {
         }
     }
 
-    private func text(_ first: (ride: TransitRide, board: TripTiming.Board, leaveBy: Date?), now: Date) -> String {
+    /// "Leave by 1:38 AM (scheduled). 1:45 AM · scheduled", or "L from Bedford Av" with no runs.
+    static func text(_ first: (ride: TransitRide, board: TripTiming.Board, leaveBy: Date?), now: Date) -> String {
         let times = TripGuideView.departures(first.board, ride: first.ride, now: now)
         guard let leave = first.leaveBy else {
             return times.map { "\($0) from \(first.ride.from.name)" } ?? "\(first.ride.line) from \(first.ride.from.name)"
         }
-        let start = leave.timeIntervalSince(now) < 60 ? "Leave now" : "Leave by \(leave.formatted(date: .omitted, time: .shortened))"
-        return [start, times].compactMap { $0 }.joined(separator: ". ")
+        return [TripTiming.leaveText(leave, for: first.board.departures.first, now: now), times].compactMap { $0 }.joined(separator: ". ")
     }
 }

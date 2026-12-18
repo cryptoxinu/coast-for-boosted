@@ -1,17 +1,30 @@
 import SwiftUI
+import os
 
 struct Garage: View {
     /// Every time Coast uses location, in the Info.plist purpose string's terms.
     static let locationNote = "Location runs during rides, while you follow a trip and when you plan one. Routes stay on this iPhone. While you follow a trip, your Apple Watch gets your position and the route ahead, live, and doesn’t store them."
 
-    static func deleteLocationHistory(routes: RouteStore = .shared) async {
+    @discardableResult
+    static func deleteLocationHistory(routes: RouteStore = .shared, comparisons: TransitComparisons = .shared) async -> Bool {
         routes.deleteAllRoutes()
         RideAnalysisCache.removeAll()
+        // Plan's Apple Maps comparisons hold start and end cells.
+        do {
+            try comparisons.removeAll()
+            return true
+        } catch {
+            Logger(subsystem: "Coast", category: "Garage").error("Apple Maps comparisons not deleted, code \((error as NSError).code).")
+            return false
+        }
     }
+
+    static let notDeleted = "Some trip history couldn’t be deleted. Try again."
 
     @Bindable var session: BoardSession
     @State private var forget = false
     @State private var deleteRoutes = false
+    @State private var deleteFailed = false
 
     var body: some View {
         List {
@@ -76,9 +89,10 @@ struct Garage: View {
         .confirmationDialog("Delete all saved routes?", isPresented: $deleteRoutes, titleVisibility: .visible) {
             Button("Delete all routes", role: .destructive) {
                 guard session.active == nil else { return }
-                Task { await Self.deleteLocationHistory() }
+                Task { deleteFailed = !(await Self.deleteLocationHistory()) }
             }
-        } message: { Text("Ride stats and heart rate stay.") }
+        } message: { Text("Apple Maps comparisons are deleted too. Ride stats and heart rate stay.") }
+        .alert(Self.notDeleted, isPresented: $deleteFailed) { Button("OK", role: .cancel) {} }
         .toolbar {
             if session.demo {
                 ToolbarItem(placement: .topBarTrailing) {

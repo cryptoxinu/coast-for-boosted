@@ -13,13 +13,14 @@ final class WatchRideController {
     /// The trip inbox and who owns the workout. Its owner is saved across a relaunch.
     @ObservationIgnored private var desk: WatchTripDesk
     @ObservationIgnored private var savedOwner: WatchWorkoutOwner?
+    @ObservationIgnored private var savedNext: WatchWorkoutOwner?
     private static let ownerKey = "coast.watch.workoutOwner"
+    /// A phone start waiting for the last workout to end, saved so a kill in those seconds doesn't lose it.
+    private static let nextKey = "coast.watch.workoutNext"
     /// Wakes for the desk's next check: a start nobody claimed, or a trip gone quiet. Re-armed only when the check comes
     /// sooner; a wake before it is due finds nothing and arms again.
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var armedFor: Date?
-    /// A phone start waiting for the last workout to end.
-    @ObservationIgnored private var nextConfiguration: HKWorkoutConfiguration?
     /// The iPhone ride this workout joined, and when it stopped recording, so its heart rate goes to that ride only.
     @ObservationIgnored private var phoneRide: Date?
     @ObservationIgnored private var phoneRideEnd: Date?
@@ -27,10 +28,10 @@ final class WatchRideController {
     init(receiver: WatchReceiver, workout: RideWorkout = .shared) {
         self.receiver = receiver
         self.workout = workout
-        let saved = UserDefaults.standard.data(forKey: Self.ownerKey)
-            .flatMap { try? JSONDecoder().decode(WatchWorkoutOwner.self, from: $0) }
-        desk = WatchTripDesk(owner: saved)
+        let saved = Self.load(Self.ownerKey), next = Self.load(Self.nextKey)
+        desk = WatchTripDesk(owner: saved, next: next)
         savedOwner = saved
+        savedNext = next
         receiver.onPacket = { [weak self] packet in self?.observe(packet) }
         receiver.onNavData = { [weak self] data in self?.receive(nav: data) }
         receiver.onNavForget = { [weak self] in
@@ -98,14 +99,13 @@ final class WatchRideController {
     /// still ending is waited for.
     func startFromPhone(_ configuration: HKWorkoutConfiguration) {
         receiver.clearCommandStatus()
-        let command = desk.phoneStart(now: .now, phase: phase)
+        let command = desk.phoneStart(now: .now, phase: phase, activity: configuration.activityType.rawValue)
         if command == .start {
             phoneRide = nil
             phoneRideEnd = nil
             Task { await workout.start(configuration) }
-        } else if desk.next != nil {
-            nextConfiguration = configuration
         }
+        sendAcks()
         save()
         arm()
     }
@@ -181,14 +181,32 @@ final class WatchRideController {
         switch command {
         case .none: break
         case .start:
-            let configuration = nextConfiguration ?? .coastRide
-            nextConfiguration = nil
+            let configuration = Self.configuration(desk.owner?.activity)
             Task { await workout.start(configuration) }
         case .end(let discard):
             workout.end(discard: discard)
         }
+        sendAcks()
         save()
         arm()
+    }
+
+    /// The phone hears whether its trip workout runs or couldn't start.
+    private func sendAcks() {
+        for ack in desk.takeAcks() { receiver.send(workoutAck: ack) }
+    }
+
+    /// The phone's activity for a start saved across a kill; a ride's without one. Outdoor either way.
+    private static func configuration(_ activity: UInt?) -> HKWorkoutConfiguration {
+        guard let activity, let type = HKWorkoutActivityType(rawValue: activity) else { return .coastRide }
+        let configuration = HKWorkoutConfiguration()
+        configuration.activityType = type
+        configuration.locationType = .outdoor
+        return configuration
+    }
+
+    private static func load(_ key: String) -> WatchWorkoutOwner? {
+        UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(WatchWorkoutOwner.self, from: $0) }
     }
 
     private func arm() {
@@ -210,8 +228,17 @@ final class WatchRideController {
         }
     }
 
-    /// The owner goes to disk when it changes, and its last word from the phone at most once a minute.
+    /// The owner goes to disk when it changes, and its last word from the phone at most once a minute. A waiting start
+    /// goes whenever it changes.
     private func save() {
+        if desk.next != savedNext {
+            savedNext = desk.next
+            if let next = desk.next, let data = try? JSONEncoder().encode(next) {
+                UserDefaults.standard.set(data, forKey: Self.nextKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.nextKey)
+            }
+        }
         let owner = desk.owner
         var now = owner, then = savedOwner
         now?.heard = nil

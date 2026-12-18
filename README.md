@@ -45,13 +45,15 @@ To look around without a board, run it on a simulator and tap **Try the demo**.
 
 After that, Coast connects on its own when you open it, and disconnects about 30 seconds after you leave unless a ride is recording. It remembers your board by its Bluetooth identifier and never picks another board by name. Turn off **Connect automatically** in Garage to connect only when you tap. **Forget board** keeps recorded rides and clears the saved connection, charge, calibration, trip checks and learned pace for that board.
 
-## What Coast does in 0.6.7 (build 20)
+## What Coast does in 0.6.8 (build 21)
 
 - **Board and range.** See live charge, speed and factory odometer readings. Compare estimated range with the rated range, or set a starting range for a ride mode in **Garage → Battery & range**. Coast learns from changes in charge and mileage even when you aren't recording a ride. It accounts for changes of mode, recent temperatures and the charge left in the pack.
 - **Wheels and rides.** The trip meter uses your wheel setup. GPS calibration and Undo belong to the board you rode. Review recorded rides on a map colored by energy, speed, elevation or Watch heart rate, check Wh per mile and export a route as GPX.
-- **Plan.** Compare skating, walking, transit and mixed trips. See the estimated charge on arrival, hills, rain and street quality. In New York City, Coast can search its bundled subway and bus timetables, including transfers. Apple Maps transit is offered separately.
-- **Directions.** Follow the chosen route with spoken turns, transit stops and automatic rerouting, or open a leg in Apple Maps or Google Maps. Coast can detect arrival and offer Resume after an automatic end. A ride you started yourself has its own End ride button.
-- **Widgets and Apple Watch.** See charge and range on the Home and Lock Screens, follow a ride or trip in a Live Activity, and start or end rides from the Watch. During a guided trip the Watch can show the next turn and tap your wrist. In **Garage → Apple Watch**, **Track trips as Watch workouts** is on by default. Switch it off to follow turns with the Watch app open. **Save rides to Health** controls workout saving separately.
+- **Plan.** Compare skating, walking, transit and mixed trips. Check the estimated charge on arrival, hills, rain and street quality. In New York City, Coast plans its own subway and bus routes from bundled timetables, including transfers and the walk or skate to each stop.
+- **Coast and Apple Maps.** Plan pairs Coast's quickest transit route with Apple Maps' transit estimate for the same departure. Compare arrival times, then follow Coast's steps or tap to open Apple Maps. If Coast has no route, you can still try Maps.
+- **Directions.** Follow spoken turns and automatic rerouting, or open a leg in Apple Maps or Google Maps. You can resume a trip after Coast detects arrival. See which train or bus to board, how many stops to go and where to get off. With your own live relay, Coast refreshes times from the start of the trip through the last transit leg, even with the phone locked. It labels scheduled times and tells you when live data gets old.
+- **Widgets and Apple Watch.** See charge and range on the Home and Lock Screens, follow a ride or trip in a Live Activity, and start or end rides from the Watch. During guidance, the Watch shows turns and taps your wrist. The Watch tells the iPhone whether a trip workout started. If it can't start, the iPhone reminds you to keep Coast open on the Watch for turns.
+- **Workout settings.** In **Garage → Apple Watch**, **Track trips as Watch workouts** is on by default. Each trip keeps the choice you made at the start, even when you resume it. **Save rides to Health** controls saving separately.
 
 ## Your board's look
 
@@ -73,7 +75,7 @@ Coast can't see battery health, individual cells or the remote's charge. It neve
 
 ## Plan data and optional services
 
-The public build uses bundled NYC subway and bus timetables. **MapKit driving traffic estimates and corridor history are off.** The app still uses Apple Maps for route searches and transit estimates. The private relay and timetable host are also off. Both URL settings ship empty, and you can set up either service independently.
+The public build uses bundled NYC subway and bus timetables. **MapKit driving traffic estimates and corridor history are off.** The app still uses Apple Maps for route searches and transit estimates. **Live arrivals and timetable updates are off by default.** Both services are self-hosted. The relay and timetable host URLs ship empty, and you can configure either one independently.
 
 ### Live arrivals and alerts
 
@@ -100,7 +102,8 @@ After changing either URL, run `xcodegen generate` and rebuild Coast. To disable
 ## Privacy
 
 - Coast uses location for planning, following a trip (including while the phone is locked) and GPS ride recording. A ride-start weather check can use a recent fix. Recorded routes and the temporary trip resume file are excluded from backup. You can turn off route saving or delete saved routes in Garage.
-- Directions and searches use Apple Maps. Opening a leg in another maps app shares the selected route points with it. Weather requests send a location rounded to about half a mile to the National Weather Service. An optional relay receives feed names and bus stop numbers. A timetable host receives requests for the manifest and schedule files.
+- Plan keeps up to 200 transit comparisons on this iPhone to show when Apple Maps is usually faster. Each comparison groups the start and end into areas about 150 meters across. This history is excluded from backups and cleared with **Delete all routes**.
+- Directions and searches use Apple Maps. Before boarding, Coast can check Apple's transit time from your current location while Coast is on screen. Opening a leg in another maps app shares the selected route points with it. Weather requests send a location rounded to about half a mile to the National Weather Service. An optional relay receives feed names and bus stop numbers. A timetable host receives requests for the manifest and schedule files.
 - During guidance the Watch receives your position and the route ahead in live messages. Coast leaves places out of the saved Watch context and complications. If enabled and authorized, the Watch saves workouts to Apple Health and shares ride heart rate with the iPhone for the ride map.
 - Coast has no analytics or account service. You decide whether to run the optional transit services.
 

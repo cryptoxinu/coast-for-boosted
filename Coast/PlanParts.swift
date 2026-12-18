@@ -273,6 +273,10 @@ struct OptionCard: View {
     var progress: Arrival?
     /// The planner's clock, for the live badge's age.
     var clock: @Sendable () -> Date = { .now }
+    /// Set on the two rows of the Coast and Apple transit pair, which then name their side and compare.
+    var pair: TransitPair?
+    /// Apple's row while MapKit hasn't answered.
+    var checking = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var arrival: Arrival? { riding ? progress : option.battery?.oneWay }
@@ -280,7 +284,7 @@ struct OptionCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             // First, so VoiceOver reads the tag and service status before the legs.
-            if tag != nil || option.impact != nil { badges }
+            if tag != nil || option.impact != nil || pair != nil { badges }
             HStack(alignment: .center, spacing: 10) {
                 // The icons get the free width first, so a short trip never wraps at default sizes.
                 strip.layoutPriority(1)
@@ -293,7 +297,7 @@ struct OptionCard: View {
                     }.fixedSize()
                 }
             }
-            // At accessibility sizes the arrival takes its own line, so neither it nor the summary breaks mid-word.
+            // At accessibility sizes the summary, arrival and battery take a line each, so the card never widens.
             let stacked = typeSize.isAccessibilitySize
             (stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 6))) {
                 HStack(spacing: 6) {
@@ -304,7 +308,7 @@ struct OptionCard: View {
                     Text(summary).font(.subheadline).foregroundStyle(Color.quiet).fixedSize(horizontal: false, vertical: true)
                 }
                 if !stacked { Spacer(minLength: 0) }
-                if let arrive = PlanMaps.arrival(option, from: updated) {
+                if let arrive = PlanMaps.arrival(option, from: updated) ?? (pair != nil ? PlanPair.arrival(option, from: updated) : nil) {
                     Text(arrive).font(.subheadline.weight(.semibold)).monospacedDigit().foregroundStyle(Color.quiet)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -341,15 +345,31 @@ struct OptionCard: View {
 
     // MARK: Tags and service
 
-    /// Wraps rather than running past the card when the tag and a long status don't fit on one line. The tag stops
-    /// growing at the first accessibility size, so "Recommended" never breaks mid-word on a phone.
+    /// Wraps rather than running past the card when the tag and a long status don't fit on one line. At accessibility
+    /// sizes each badge takes its own line and wraps inside it, as the road badges do. The tag stops growing at the
+    /// first accessibility size, so "Recommended" never breaks mid-word on a phone.
     private var badges: some View {
-        WrappingRow(spacing: 6) {
+        let stacked = typeSize.isAccessibilitySize
+        return (stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6)) : AnyLayout(WrappingRow(spacing: 6))) {
+            // The tag first, as on every card, so VoiceOver reads "Recommended" before the pair's side and lead.
             if let tag {
                 Text(tag.rawValue).font(.caption.weight(.bold)).foregroundStyle(tag == .recommended ? .black : .white)
                     .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(tag == .recommended ? Color.ember : Color.white.opacity(0.14), in: Capsule())
+            }
+            if let pair {
+                Text(PlanPair.name(option)).font(.caption.weight(.bold)).foregroundStyle(.white)
+                    .padding(.horizontal, 8).padding(.vertical, 3).background(Color.white.opacity(0.14), in: Capsule())
+                if let badge = PlanPair.badge(option, pair) {
+                    // Words first: Faster gets a bolt as well, never colour alone.
+                    Label(badge, systemImage: badge == PlanPair.faster ? "bolt.fill" : badge == PlanPair.same ? "equal" : "tortoise.fill")
+                        .font(.caption.weight(.bold)).foregroundStyle(badge == PlanPair.faster ? .black : .white)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(badge == PlanPair.faster ? Color.mint : Color.white.opacity(0.14), in: Capsule())
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("pairBadge-\(option.id)")
+                }
             }
             if let impact = option.impact {
                 Label(impact.label, systemImage: "exclamationmark.triangle.fill").font(.caption.weight(.bold)).foregroundStyle(.black)
@@ -433,7 +453,7 @@ struct OptionCard: View {
 
     private var summary: String {
         switch option.kind {
-        case .apple: return PlanMaps.summary
+        case .apple: return checking ? PlanPair.checking : PlanMaps.summary
         case .walk: return distance(option.walkMiles)
         case .skate:
             var parts = [distance(option.skateMiles)]
@@ -480,8 +500,23 @@ struct OptionCard: View {
                         if !isLast { Capsule().fill(tint(step)).frame(width: 3).frame(minHeight: 14, maxHeight: .infinity).padding(.vertical, 3) }
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(title(step, isLast)).font(.subheadline.weight(.semibold))
-                        Text(detail(step)).font(.footnote).foregroundStyle(Color.quiet)
+                        if case .ride(let ride) = step {
+                            // The time and its source age together: an old live time turns into its timetable time or
+                            // an estimate on screen, not only at the next plan.
+                            TimelineView(.periodic(from: .now, by: 30)) { context in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(PlanStep.board(ride, now: max(updated, context.date))).font(.subheadline.weight(.semibold))
+                                    Text(rideDetail(ride, now: context.date)).font(.footnote).foregroundStyle(Color.quiet)
+                                }
+                            }
+                            Text(PlanStep.getOff(ride)).font(.subheadline.weight(.semibold))
+                            if ride.approximatePath {
+                                Label(PlanStep.approximate, systemImage: "scribble").font(.footnote).foregroundStyle(Color.quiet)
+                            }
+                        } else {
+                            Text(title(step, isLast)).font(.subheadline.weight(.semibold))
+                            Text(detail(step)).font(.footnote).foregroundStyle(Color.quiet)
+                        }
                     }.padding(.top, 3).padding(.bottom, isLast ? 0 : 12).fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -507,18 +542,22 @@ struct OptionCard: View {
     }
     private func title(_ step: TransitStep, _ isLast: Bool) -> String {
         switch step {
-        case .ride(let ride): ride.swapped ? "\(ride.line) to \(ride.to.name)" : "\(ride.line) toward \(ride.toward)"
+        case .ride(let ride): PlanStep.board(ride, now: updated)
         case .move(let move):
             move.inStation ? "Change at \(move.toward)"
                 : "\(move.walking ? "Walk" : "Skate") to \(isLast || move.toward.isEmpty ? "your destination" : move.toward)"
         }
     }
+    /// "Scheduled · 12 min ride", "Live · 2 min ago · 12 min ride", or the usual gap when no run is known.
+    private func rideDetail(_ ride: TransitRide, now: Date) -> String {
+        let ridden = "\(Int(ride.minutes.rounded())) min ride"
+        // No run to name: the time is an estimate, and no frequency is made up from one wait.
+        guard let source = PlanStep.source(ride, now: now) else { return "Estimated · \(ridden)" }
+        return "\(source) · \(ridden)"
+    }
     private func detail(_ step: TransitStep) -> String {
         switch step {
-        case .ride(let ride):
-            let start = ride.departs.map { "Leaves \(time($0))" } ?? "About \(max(1, Int(ride.wait.rounded()))) min wait"
-            return "\(start). " + [ride.stopCount, "\(Int(ride.minutes.rounded())) min", "off at \(ride.to.name)"].compactMap { $0 }
-                .joined(separator: ", ")
+        case .ride(let ride): return rideDetail(ride, now: updated)
         case .move(let move):
             let total = max(1, Int((move.minutes + move.station).rounded()))
             if move.inStation { return "\(total) min" }
@@ -568,13 +607,6 @@ enum PlanMaps {
     /// Door to door, from where the rider is or the typed start.
     static func request(_ option: TripOption, from origin: PlanPlace, to destination: PlanPlace) -> PlanMapsRequest {
         PlanMapsRequest(from: origin.isHere ? nil : origin, to: destination, mode: option.kind == .skate ? .cycling : .transit)
-    }
-
-    /// The transit part of a Coast way, from its first station to its last.
-    static func transitPart(_ option: TripOption) -> PlanMapsRequest? {
-        guard let first = option.rides.first, let last = option.rides.last else { return nil }
-        return PlanMapsRequest(from: PlanPlace(name: first.from.name, spot: first.from.spot),
-                               to: PlanPlace(name: last.to.name, spot: last.to.spot), mode: .transit)
     }
 
     /// `-plan-maps-fails` stands in a Maps that refuses, so UI tests see the failure without leaving Coast.
@@ -633,9 +665,9 @@ final class PlanHandoff {
         report(opener.open(PlanMaps.request(option, from: origin, to: destination)), for: option)
     }
 
-    func openTransit(_ option: TripOption) {
-        guard let request = PlanMaps.transitPart(option) else { return }
-        report(opener.open(request), for: option)
+    /// A Coast transit card's Maps button: the same door-to-door transit directions as Apple's card, no chooser.
+    func openTransit(_ option: TripOption, from origin: PlanPlace, to destination: PlanPlace) {
+        report(opener.open(PlanMapsRequest(from: origin.isHere ? nil : origin, to: destination, mode: .transit)), for: option)
     }
 
     func selected(_ id: String?) {
@@ -648,6 +680,94 @@ final class PlanHandoff {
         failures += 1
         AccessibilityNotification.Announcement(PlanMaps.failure).post()
     }
+}
+
+/// Coast's best transit and Apple's, side by side (S21 §3.7.1 item 5). Each row names its side, says Faster or by
+/// how much it is slower in words, never by colour alone, and shows its minutes and arrival.
+enum PlanPair {
+    static let title = "Transit"
+    static let checking = "Checking Apple Maps…"
+    static let usuallyFaster = "Apple Maps is usually faster here."
+    static let faster = "Faster"
+    static let same = "About the same"
+
+    static func name(_ option: TripOption) -> String { option.kind == .apple ? "Apple Maps" : "Coast" }
+
+    /// "Faster", "5 min slower" or "About the same" for one row. Nil until Apple's time is known.
+    static func badge(_ option: TripOption, _ pair: TransitPair) -> String? {
+        guard let lead = pair.lead else { return nil }
+        let apple = option.kind == .apple
+        switch lead {
+        case .same: return same
+        case .apple(let minutes): return apple ? faster : "\(minutes) min slower"
+        case .coast(let minutes): return apple ? "\(minutes) min slower" : faster
+        }
+    }
+
+    /// "Arrive 2:09 PM" on both rows of the pair, as the hero says it: Apple's from when it was asked, Coast's from
+    /// the plan's leave time, "about" for an inferred arrival and none for an estimate.
+    static func arrival(_ option: TripOption, from now: Date) -> String? { PlanView.arrival(option, at: now) }
+
+    /// The row in one line, as VoiceOver reads it before the card: "Coast · 34 min · arrive 2:09 PM · L + M" or
+    /// "Apple Maps · 29 min · arrive 2:04 PM". Apple's without a time: "Apple Maps · Checking Apple Maps…".
+    static func line(_ option: TripOption, from now: Date, checking: Bool = false) -> String {
+        var parts = [name(option)]
+        if option.timeKnown {
+            parts.append("\(Int(option.minutes.rounded())) min")
+            if let arrive = arrival(option, from: now) { parts.append(arrive.replacingOccurrences(of: "Arrive", with: "arrive")) }
+        } else if checking {
+            parts.append(Self.checking)
+        }
+        if option.kind == .transit, !option.rides.isEmpty { parts.append(option.rides.map(\.line).joined(separator: " + ")) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// A ride's step on a Plan card, in the guide's words (§3.7.1 item 6): "Board the L toward 8 Av at Bedford Av · 1:45 AM",
+/// its time's source as a word, then "Get off at 14 St-Union Sq · 3 stops".
+enum PlanStep {
+    /// The run's time: live when a current feed gives it, else the timetable run the re-timed trip still catches. Once
+    /// the live time is over 5 minutes old, the same run's own timetable time when it has one.
+    static func time(_ ride: TransitRide, now: Date) -> Date? {
+        if aged(ride, now: now) != nil, let scheduled = ride.scheduledDeparts { return scheduled }
+        return ride.departs ?? ride.timetableDeparts
+    }
+
+    /// Whole minutes since a live time was fetched, from 5 minutes on (S23), as the feed and the guide count it. Nil for a fresh or timetable time.
+    static func aged(_ ride: TransitRide, now: Date) -> Int? {
+        guard ride.source != .scheduled, ride.departs != nil, let fetched = ride.fetched else { return nil }
+        let age = now.timeIntervalSince(fetched)
+        return age >= LiveTransit.staleAfter ? Int(age / 60) : nil
+    }
+
+    /// An aged live time with no timetable counterpart is an estimate: "about 1:41 AM", never relabelled scheduled.
+    static func board(_ ride: TransitRide, now: Date) -> String {
+        let text = "Board the \(ride.line) \(ride.way) at \(ride.from.name)"
+        guard let time = time(ride, now: now) else { return text }
+        let estimate = aged(ride, now: now) != nil && ride.scheduledDeparts == nil
+        return text + " · " + (estimate ? "about " : "") + time.formatted(date: .omitted, time: .shortened)
+    }
+
+    static func getOff(_ ride: TransitRide) -> String {
+        // The timetable's stops, or no number at all.
+        "Get off at \(ride.to.name)" + (ride.stopCount.map { " · " + $0 } ?? "")
+    }
+
+    /// Where the time comes from, in a word: "Live", "Live · 3 min ago", "Live departure · arrival scheduled" or
+    /// "Scheduled". Live data more than 5 minutes old is never called live (S23): it is the run's own timetable time
+    /// when there is one, else "Last seen 6 min ago". Nil without a timetable run, when the card
+    /// gives the usual gap instead.
+    static func source(_ ride: TransitRide, now: Date) -> String? {
+        guard time(ride, now: now) != nil else { return nil }
+        if let age = aged(ride, now: now) { return ride.scheduledDeparts == nil ? "Last seen \(age) min ago" : "Scheduled" }
+        guard ride.source != .scheduled, let fetched = ride.fetched else { return "Scheduled" }
+        let age = now.timeIntervalSince(fetched)
+        let live = ride.source == .live ? "Live" : "Live departure · arrival scheduled"
+        return age >= 60 ? "\(live) · \(Int(age / 60)) min ago" : live
+    }
+
+    /// Under a ride drawn straight from stop to stop.
+    static let approximate = "Map line is approximate"
 }
 
 /// Holds the result's shape while the plan loads.

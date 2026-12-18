@@ -20,40 +20,78 @@ struct RerouteRanking {
     /// Seconds to ride `route` leaving at `start`, weighted as Plan weights streets.
     func seconds(_ route: FrozenRoute, start: Date) -> Double {
         guard !route.walking else { return route.meters / Self.walkingSpeed }
+        return leg(route, start: start).total * (streets(route.path)?.factor ?? 1)
+    }
+
+    /// Skating `route` leaving at `start` on Plan's clock, unweighted: what `TripOption.timed` gives a skate leg.
+    func leg(_ route: FrozenRoute, start: Date, mode: Int? = nil) -> LegSeconds {
         let found = streets(route.path)
         let timing = found.map { LegTiming(climb: $0.climb) }
-        let leg = pace.seconds(miles: route.meters / 1609.344, quality: found?.quality, timing: timing, mode: mode)
-        return leg.total * (found?.factor ?? 1)
+        return pace.seconds(miles: route.meters / 1609.344, quality: found?.quality, timing: timing, mode: mode ?? self.mode)
+    }
+
+    /// A skate leg's new way from here, timed as Plan predicts a leg, for the trip's comparison.
+    /// `left` is how much of the replaced route was still ahead; `mode` is the leg's planned mode, which its check
+    /// holds the ride to.
+    func way(_ route: FrozenRoute, left: Double, mode: Int?, start: Date) -> LegReroute {
+        let leg = leg(route, start: start, mode: mode)
+        return LegReroute(left: left, meters: route.meters, base: leg.base / max(pace.scale, 0.01) + leg.hill, exposure: 0,
+                          predicted: leg.total)
     }
 }
 
 extension RerouteRanking {
-    /// Apple's way counts as on the old route within this.
-    static let onRoute = 25.0
+    /// Apple's way is on the old route within this: the same street, drawn from the same map. A parallel street is
+    /// farther, so passing near the route isn't joining it.
+    static let onRoute = 8.0
+    /// Apple's way must stay on the old route this far, so it turns onto it rather than crossing or passing it.
+    static let sharedMeters = 30.0
     /// Rejoining that close to the end is just arriving.
     static let endMeters = 50.0
+    static let step = 5.0
 
-    /// Back to the old route rather than Apple's new one, from `along` meters on it. Only when Apple's way from here
-    /// steps straight onto the old route, within `RerouteGate.rejoinMeters` and about as far as the straight line so
-    /// no barrier lies between, and rejoining is no more than `RerouteGate.rejoinSlack` slower.
+    /// Back to the old route rather than Apple's new one, from `along` meters on it. Only when Apple's own way from
+    /// here joins the old route, within `RerouteGate.rejoinMeters` and about as far as the straight line so the
+    /// pointer crosses no barrier, then runs on along it; and rejoining is no more than `RerouteGate.rejoinSlack`
+    /// slower. Without that routed connection, Apple's way is kept.
     func prefersRejoin(_ new: FrozenRoute, old: FrozenRoute, along: Double, start: Date) -> Bool {
+        rejoin(new, old: old, along: along, start: start) != nil
+    }
+
+    /// Where the rider rejoins when `prefersRejoin` holds: `lead` meters along Apple's way, at `merge` meters along the
+    /// old route. "Back to route" aims there. Nil when Apple's way is better.
+    func rejoin(_ new: FrozenRoute, old: FrozenRoute, along: Double, start: Date) -> (lead: Double, merge: Double)? {
         let oldLine = RouteIndex(old.path), newLine = RouteIndex(new.path)
-        guard let here = new.path.first, oldLine.length > Self.endMeters else { return false }
+        guard let here = new.path.first, oldLine.length > Self.endMeters else { return nil }
         var lead = 0.0
         while lead <= min(RerouteGate.rejoinMeters, newLine.length) {
             let point = newLine.spot(at: lead)
-            if let merge = oldLine.matches(point, from: max(0, along - Self.endMeters), to: oldLine.length - Self.endMeters).first,
-               merge.offset <= Self.onRoute {
-                guard lead <= here.meters(to: point) * 1.5 + 10 else { return false }
+            if let merge = Self.joins(newLine, at: lead, oldLine, from: max(0, along - Self.endMeters)) {
+                guard lead <= here.meters(to: point) * 1.5 + 10 else { return nil }
                 let perMeter = seconds(old, start: start) / oldLine.length
-                return (lead + oldLine.length - merge.along) * perMeter <= seconds(new, start: start) + RerouteGate.rejoinSlack
+                let quick = (lead + oldLine.length - merge) * perMeter <= seconds(new, start: start) + RerouteGate.rejoinSlack
+                return quick ? (lead, merge) : nil
             }
-            lead += 5
+            lead += Self.step
         }
-        return false
+        return nil
     }
 
-    /// What the plan has loaded now: the rider's pace and mode, the street and terrain map.
+    /// Where on the old route Apple's way joins it at `lead` meters: on it there, short of its last 50 m, and on it
+    /// for the next `sharedMeters` of Apple's way, moving forward along it. Nil where Apple's way only comes near.
+    private static func joins(_ new: RouteIndex, at lead: Double, _ old: RouteIndex, from low: Double) -> Double? {
+        guard let merge = old.matches(new.spot(at: lead), from: low, to: old.length - endMeters).first, merge.offset <= onRoute else {
+            return nil
+        }
+        var last = merge.along, ahead = lead + step
+        while ahead <= min(new.length, lead + sharedMeters) {
+            guard let next = old.matches(new.spot(at: ahead), from: last).first, next.offset <= onRoute else { return nil }
+            last = next.along
+            ahead += step
+        }
+        return merge.along
+    }
+
     @MainActor init(plan: PlanModel) {
         pace = plan.rider.pace
         mode = plan.rider.mode ?? 2

@@ -91,6 +91,14 @@ struct TripPromise: Codable, Equatable, Sendable {
     /// Coast rerouted the guided trip on its own. Its checks are kept and say so.
     var rerouted: Bool?
 
+    /// Coast rerouted skate leg `leg`: it is compared with its new way from here on.
+    mutating func reroute(leg: Int, _ way: LegReroute) {
+        rerouted = true
+        guard var legs, legs.indices.contains(leg) else { return }
+        legs[leg] = legs[leg].rerouted(way)
+        self.legs = legs
+    }
+
     mutating func bind(ride: UUID, leg: Int) {
         guard legs?.indices.contains(leg) == true else { return }
         bound = (bound ?? [:]).merging([ride: leg]) { _, new in new }

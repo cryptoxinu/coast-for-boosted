@@ -176,6 +176,17 @@ final class Threads: @unchecked Sendable {
     func note() { lock.withLock { seen.append(Thread.isMainThread) } }
 }
 
+/// A relay that always answers `live`.
+private struct Answering: LiveSource {
+    let live: LiveTransit
+    func update(_ current: LiveTransit, for rides: [TransitRide], at now: Date) async -> LiveTransit { live }
+}
+
+/// No signal: every fetch fails and leaves the live times as they were, as the relay's does.
+private struct Unchanged: LiveSource {
+    func update(_ current: LiveTransit, for rides: [TransitRide], at now: Date) async -> LiveTransit { current }
+}
+
 final class TestClock: @unchecked Sendable {
     var now = Grid.start
 }
@@ -194,6 +205,8 @@ final class TripSessionTests: XCTestCase {
     private var workouts: FakeWorkouts!
     /// "Track trips as Watch workouts", as the app reads it at each Start.
     private var tracksTrips = true
+    /// Demo opens no real Watch workout, and doesn't decide the trip's choice either.
+    private var demo = false
     private var trips: TripSession!
 
     override func setUp() async throws {
@@ -223,9 +236,14 @@ final class TripSessionTests: XCTestCase {
                                   defaults: defaults, clock: { clock.now })
         workouts = FakeWorkouts()
         session.workouts = workouts
-        session.tracksTrips = { [weak self] in self?.tracksTrips ?? true }
+        session.tracksTrips = { [weak self] in self.map { $0.demo ? nil : $0.tracksTrips } ?? true }
+        // No real timetable in tests: a resumed trip gets the one a test sets, or none.
+        session.loadSchedule = { [weak self] in self?.schedule }
         return session
     }
+
+    /// The timetable a resumed trip loads.
+    private var schedule: (any ScheduleSource)?
 
     // MARK: Trips
 
@@ -234,21 +252,28 @@ final class TripSessionTests: XCTestCase {
         return TripOption(id: "skate", kind: .skate, draft: Itinerary(steps: [.move(move)], extraFares: 0))
     }
 
-    /// Walk to Bedford Av, the L three stops to 1 Av, then skate route A from there.
-    /// The L from Bedford Av to 1 Av, with the timetable's four calls 400 m apart. `dense` draws its path as a
-    /// 200-point shape; without `calls` it is a ride whose stops are unknown.
-    private func mixedOption(walk: Double = 1, calls: Bool = true, dense: Bool = false) -> TripOption {
+    /// Walk to Bedford Av, the L three stops to 1 Av, then skate route A from there. The line's drawing has `shape`
+    /// segments; its calls are the timetable's four stops, 400 m and 2 min apart from 3 min after the start. Without
+    /// `calls` it is a ride whose stops are unknown.
+    private func mixedOption(walk: Double = 1, calls: Bool = true, shape: Int = 3, run: RunKey? = nil,
+                             departs: Date? = nil, swapped: Bool = false, toward: String = "8 Av") -> TripOption {
         let stops = (0...3).map { Grid.spot(Double($0) * 400, 1000) }
+        let names = ["Bedford Av", "Lorimer St", "Graham Av", "1 Av"]
         let from = TransitStop(index: 0, id: "L08", name: "Bedford Av", spot: stops[0], accessible: true, bus: false)
         let to = TransitStop(index: 3, id: "L06", name: "1 Av", spot: stops[3], accessible: true, bus: false)
-        let path = dense ? (0..<200).map { Grid.spot(Double($0) * 1200 / 199, 1000) } : stops
-        var ride = TransitRide(route: "L", toward: "8 Av", from: from, to: to, path: path, scheduledWait: 3, scheduled: 6, wait: 3, minutes: 6)
+        var ride = TransitRide(route: "L", toward: toward, from: from, to: to,
+                               path: (0...shape).map { Grid.spot(Double($0) * 1200 / Double(shape), 1000) },
+                               scheduledWait: 3, scheduled: 6, wait: 3, minutes: 6)
         if calls {
             ride.calls = ["L08", "L07", "L09", "L06"].enumerated().map { index, id in
-                let at = Grid.start + 240 + Double(index) * 120
-                return StopCall(stop: id, name: id, spot: stops[index], arrives: at, departs: at)
+                let at = Grid.start + 180 + Double(index) * 120
+                return StopCall(stop: id, name: names[index], spot: stops[index], arrives: at, departs: at)
             }
         }
+        ride.run = run
+        if swapped { ride.liveStops = 3 }
+        ride.scheduledDeparts = departs
+        ride.scheduledArrives = departs.map { $0 + 360 }
         let walk = TransitMove(from: Grid.spot(0, 900), to: stops[0], toward: "Bedford Av", miles: 0.06, minutes: walk, walking: true)
         let skate = TransitMove(from: Grid.spot(0, 0), to: Grid.spot(200, 100), toward: "", miles: 300 / 1609.344, minutes: 1)
         return TripOption(id: "mixed", kind: .transit, draft: Itinerary(steps: [.move(walk), .ride(ride), .move(skate)], extraFares: 0))
@@ -899,6 +924,52 @@ final class TripSessionTests: XCTestCase {
 
     // MARK: Transit legs
 
+    /// On scheduled times, as underground, a late train must never lead to getting off early. A
+    /// minute before the timetable's arrival, with no stop counted, the Watch says Ride, not Exit, and gives the next
+    /// stop as an estimate. A counted stop still names the next as fact (below and in the test after).
+    func testScheduledTimesNeverSayExitOrNameTheNextStopAsFact() throws {
+        let trip = guide(mixedOption())
+        trips.start(trip, routes: [2: Grid.routeA], navigator: .coast)
+        trips.next()
+        let arrives = try XCTUnwrap(trip.shownArrival(now: clock.now)?.arrives)
+        clock.now = arrives - 30
+        // A fix between stops, nowhere near a station: nothing is counted.
+        drive([TripFix(spot: Grid.spot(200, 1300), accuracy: 30, time: clock.now)])
+        XCTAssertEqual(trips.stopsPassed, 0)
+        let transit = try XCTUnwrap(watch.sent.last?.transit)
+        XCTAssertEqual(transit.source, "scheduled")
+        XCTAssertEqual(transit.action, "Ride", "Never Exit on the timetable's time alone")
+        XCTAssertNil(transit.next, "No next stop as fact")
+        XCTAssertNotNil(transit.nextAbout)
+        XCTAssertFalse(transit.rows(stopsLeft: nil).contains { $0.hasPrefix("Next: ") })
+
+        drive([TripFix(spot: Grid.spot(400, 1010), accuracy: 30, time: clock.now + 5)])
+        XCTAssertEqual(watch.sent.last?.transit?.next, "Graham Av", "A counted stop: the next is known")
+        XCTAssertNil(watch.sent.last?.transit?.nextAbout)
+    }
+
+    /// A line the live feed swapped in goes "to" the stop to get off, on the Watch as on the phone.
+    func testASwappedLineReadsToItsExitOnTheWatch() throws {
+        let trip = guide(mixedOption(swapped: true))
+        trips.start(trip, routes: [2: Grid.routeA], navigator: .coast)
+        trips.next()
+        XCTAssertEqual(trip.leg.title, "Board the L to 1 Av at Bedford Av")
+        let transit = try XCTUnwrap(watch.sent.last?.transit)
+        XCTAssertNil(transit.toward, "Not toward the stop to get off")
+        XCTAssertEqual(transit.rows(stopsLeft: nil)[1], "L to 1 Av")
+    }
+
+    /// A run whose sign isn't known also goes "to" the stop to get off, on the Watch as on the phone.
+    func testAnUnknownSignReadsToItsExitOnTheWatch() throws {
+        let trip = guide(mixedOption(toward: ""))
+        trips.start(trip, routes: [2: Grid.routeA], navigator: .coast)
+        trips.next()
+        XCTAssertEqual(trip.leg.title, "Board the L to 1 Av at Bedford Av")
+        let transit = try XCTUnwrap(watch.sent.last?.transit)
+        XCTAssertNil(transit.toward, "No empty direction")
+        XCTAssertEqual(transit.rows(stopsLeft: nil)[1], "L to 1 Av")
+    }
+
     func testATransitLegShowsTheLineAndCountsStopsAboveGround() {
         let trip = guide(mixedOption())
         trips.start(trip, routes: [2: Grid.routeA], navigator: .coast)
@@ -906,10 +977,21 @@ final class TripSessionTests: XCTestCase {
         trips.next()
         XCTAssertEqual(trip.leg.kind, .ride)
         XCTAssertEqual(location.starts.last, .coarse, "No precise GPS on the train")
-        XCTAssertEqual(watch.sent.last?.transit, WatchNav.Transit(line: "L", board: "Bedford Av", exit: "1 Av", stops: 3, stopsLeft: nil))
+        XCTAssertEqual(watch.sent.last?.transit, WatchNav.Transit(line: "L", board: "Bedford Av", exit: "1 Av", stops: 3, stopsLeft: nil,
+                                                                  action: "Board", toward: "8 Av", departs: Grid.start + 180,
+                                                                  source: "scheduled", next: nil,
+                                                                  arrives: trip.shownArrival(now: clock.now)?.arrives, nextAbout: "Lorimer St"),
+                       "On the platform: board, toward 8 Av, the plan's average wait, scheduled, the arrival the Watch "
+                       + "shows once aboard, and the next stop by the timetable as an estimate, not a "
+                       + "fact")
         drive([TripFix(spot: Grid.spot(400, 1010), accuracy: 30, time: Grid.start + 60)])
         XCTAssertEqual(trips.stopsPassed, 1)
         XCTAssertEqual(watch.sent.last?.transit?.stopsLeft, 2)
+        XCTAssertEqual(watch.sent.last?.transit?.action, "Ride", "A stop passed means aboard")
+        XCTAssertEqual(watch.sent.last?.transit?.next, "Graham Av")
+        drive([TripFix(spot: Grid.spot(800, 1010), accuracy: 30, time: Grid.start + 120)])
+        XCTAssertEqual(watch.sent.last?.transit?.stopsLeft, 1)
+        XCTAssertEqual(watch.sent.last?.transit?.action, "Exit", "One stop left: get ready to get off")
         trips.next()
         XCTAssertEqual(trip.leg.kind, .skate)
         XCTAssertNotNil(trips.follower)
@@ -920,10 +1002,11 @@ final class TripSessionTests: XCTestCase {
     /// Delta audit R1: stops are the timetable's calls, saved with the trip and counted from those. A dense shape is
     /// never counted, before or after Coast is closed, and a ride without calls shows no number at all.
     func testStopsCountTheCallsNeverTheShapeAndSurviveResume() throws {
-        let trip = guide(mixedOption(dense: true))
+        let trip = guide(mixedOption(shape: 199))
         trips.start(trip, routes: [2: Grid.routeA], navigator: .coast)
         trips.next()
-        XCTAssertEqual(watch.sent.last?.transit, WatchNav.Transit(line: "L", board: "Bedford Av", exit: "1 Av", stops: 3, stopsLeft: nil))
+        XCTAssertEqual(watch.sent.last?.transit?.stops, 3)
+        XCTAssertNil(watch.sent.last?.transit?.stopsLeft)
         drive([TripFix(spot: Grid.spot(200, 1005), accuracy: 20, time: Grid.start + 60)])
         XCTAssertEqual(trips.stopsPassed, 0, "Between stations, next to shape points but no stop")
         XCTAssertNil(watch.sent.last?.transit?.stopsLeft)
@@ -949,13 +1032,232 @@ final class TripSessionTests: XCTestCase {
         XCTAssertEqual(watch.sent.last?.transit?.stopsLeft, 1)
     }
 
-    func testARideWithoutCallsShowsNoStopCount() {
-        trips.start(guide(mixedOption(calls: false, dense: true)), routes: [2: Grid.routeA], navigator: .coast)
+    /// The plan's 3-minute run leaves before the rider reaches the platform. Next boards the
+    /// 10-minute run, which skips Lorimer St. The Watch, the resume file and a relaunch all carry that run: its
+    /// departure, arrival, calls, next stop and stop count, never the missed one's.
+    func testBoardingALaterRunCarriesItToTheWatchAndTheResumeFile() throws {
+        let stops = (0...3).map { Grid.spot(Double($0) * 400, 1000) }
+        func call(_ index: Int, _ seconds: Double) -> StopCall {
+            StopCall(stop: ["L08", "L07", "L09", "L06"][index], name: ["Bedford Av", "Lorimer St", "Graham Av", "1 Av"][index],
+                     spot: stops[index], arrives: Grid.start + seconds, departs: Grid.start + seconds)
+        }
+        let planned = RideDeparture(departs: Grid.start + 180, arrives: Grid.start + 540, source: .scheduled, route: "L", toward: "8 Av",
+                                    run: key("now", match: 1), calls: [call(0, 180), call(1, 300), call(2, 420), call(3, 540)], fetched: nil)
+        let later = RideDeparture(departs: Grid.start + 600, arrives: Grid.start + 900, source: .scheduled, route: "L", toward: "8 Av",
+                                  run: key("now", match: 2), calls: [call(0, 600), call(2, 750), call(3, 900)], fetched: nil)
+        let timetable = FixedSchedule([planned, later], generation: "now")
+        var option = mixedOption(run: key("now", match: 1), departs: Grid.start + 180)
+        guard case .ride(var ride) = option.itinerary.steps[1] else { return XCTFail("The ride") }
+        ride.calls = planned.calls
+        option = TripOption(id: "mixed", kind: .transit, draft: Itinerary(steps: [option.itinerary.steps[0], .ride(ride), option.itinerary.steps[2]],
+                                                                          extraFares: 0))
+        let clock = clock
+        let trip = TripGuide(option: option, alternatives: [], destination: "Kent Ave", live: LiveTransit(schedule: timetable), control: rides,
+                             source: NoLiveTimes(), clock: { clock.now })
+        trips.start(trip, routes: [2: Grid.routeA], navigator: .coast)
+        XCTAssertEqual(trip.aim?.departs, Grid.start + 180)
+        clock.now = Grid.start + 150
         trips.next()
-        XCTAssertEqual(watch.sent.last?.transit, WatchNav.Transit(line: "L", board: "Bedford Av", exit: "1 Av", stops: nil, stopsLeft: nil))
+        XCTAssertEqual(trip.leg.kind, .ride)
+        XCTAssertEqual(trip.boardedRun?.departs, Grid.start + 600, "Too late for the 3-minute run: the 10-minute one")
+        let transit = try XCTUnwrap(watch.sent.last?.transit)
+        XCTAssertEqual(transit.departs, Grid.start + 600)
+        XCTAssertEqual(transit.arrives, Grid.start + 900)
+        XCTAssertEqual(transit.stops, 2, "That run skips Lorimer St")
+        // By the timetable alone, the next stop is an estimate, so it comes as "about".
+        XCTAssertEqual(transit.nextAbout, "Graham Av")
+        XCTAssertNil(transit.next)
+        XCTAssertEqual(transit.action, "Board")
+        XCTAssertEqual(trips.transitNote, "Arrive \((Grid.start + 900).formatted(date: .omitted, time: .shortened)) · scheduled")
+
+        store.flush()
+        let saved = try XCTUnwrap(store.load(at: clock.now))
+        let kept = try XCTUnwrap(saved.option.rides.first)
+        XCTAssertEqual(kept.run?.match, 2)
+        XCTAssertEqual(kept.scheduledDeparts, Grid.start + 600)
+        XCTAssertEqual(kept.scheduledArrives, Grid.start + 900)
+        XCTAssertEqual(kept.calls.map(\.stop), ["L08", "L09", "L06"])
+
+        // Killed on the platform and relaunched: the trip waits for the run it boarded.
+        clock.now = Grid.start + 300
+        let reopened = makeSession()
+        reopened.loadResumable()
+        reopened.resume(control: rides, source: NoLiveTimes())
+        let resumed = try XCTUnwrap(reopened.guide)
+        XCTAssertNil(reopened.ending)
+        XCTAssertEqual(resumed.boardedRun?.departs, Grid.start + 600)
+        XCTAssertEqual(resumed.moment(at: clock.now).rideArrival, Grid.start + 900)
+        XCTAssertEqual(resumed.leg.ride?.stops, 2)
+        reopened.close()
+    }
+
+    /// The change starts at the trip's start with 3 min of walking to the platform, and
+    /// the only run leaves 2 min in. It leaves after the leg starts but before the rider can reach it, so Next finds no
+    /// run: no time and no Board on the phone, the Watch, the resume file or a relaunch, even once a relaunched trip's
+    /// refresh brings the timetable back: it still counts from the platform time, not the leg's start.
+    func testATrainLeavingBeforeThePlatformIsNeverOfferedToBoard() async throws {
+        let only = RideDeparture(departs: Grid.start + 120, arrives: Grid.start + 480, source: .scheduled, route: "L", toward: "8 Av",
+                                 run: key("now", match: 1), calls: [], fetched: nil)
+        let clock = clock
+        let trip = TripGuide(option: mixedOption(walk: 3, run: key("now", match: 1), departs: Grid.start + 120), alternatives: [],
+                             destination: "Kent Ave", live: LiveTransit(schedule: FixedSchedule([only], generation: "now")), control: rides,
+                             source: NoLiveTimes(), clock: { clock.now })
+        trips.start(trip, routes: [2: Grid.routeA], navigator: .coast)
+        XCTAssertNil(trip.aim, "Out of reach from the start")
+        trips.next()
+        XCTAssertEqual(trip.leg.kind, .ride)
+        XCTAssertNil(trip.boardedRun)
+        XCTAssertNil(trip.shownArrival(now: clock.now), "No time on the phone")
+        XCTAssertNotEqual(trip.scheduledArrival, Grid.start + 480)
+        let transit = try XCTUnwrap(watch.sent.last?.transit)
+        XCTAssertNotEqual(transit.action, "Board", "Nothing to board")
+        XCTAssertNil(transit.departs)
+        XCTAssertNil(transit.arrives)
+        XCTAssertNil(transit.source)
+        XCTAssertNil(trips.transitNote)
+        // No "Board the L" in the guide, the voice, the Lock Screen or the Watch heading.
+        let neutral = "L from Bedford Av · no trains listed"
+        XCTAssertEqual(trip.leg.title, neutral)
+        XCTAssertEqual(speech.said.last, "L from Bedford Av, no trains listed", "Said on the leg change, with a pause for the dot")
+        XCTAssertFalse(speech.said.contains { $0.contains("Board") })
+        XCTAssertEqual(trips.state.text, neutral, "The Live Activity's text")
+        XCTAssertEqual(watch.sent.last?.title, neutral)
+
+        store.flush()
+        let saved = try XCTUnwrap(store.load(at: clock.now))
+        let kept = try XCTUnwrap(saved.option.rides.first)
+        XCTAssertNil(kept.run)
+        XCTAssertNil(kept.scheduledDeparts)
+        XCTAssertNil(kept.departs)
+
+        clock.now = Grid.start + 30
+        let reopened = makeSession()
+        reopened.loadResumable()
+        reopened.resume(control: rides, source: Answering(live: LiveTransit(schedule: FixedSchedule([only], generation: "now"))))
+        let resumed = try XCTUnwrap(reopened.guide)
+        XCTAssertNil(resumed.boardedRun)
+        XCTAssertNil(resumed.shownArrival(now: clock.now))
+        XCTAssertNotEqual(watch.sent.last?.transit?.action, "Board", "Nor after a relaunch")
+        XCTAssertEqual(watch.sent.last?.title, neutral)
+        await resumed.refresh()
+        XCTAssertNil(resumed.boardedRun, "The run still leaves before the platform")
+        XCTAssertNil(resumed.shownArrival(now: clock.now))
+        reopened.close()
+    }
+
+    /// The feed cancels both runs left, so Next finds none. Killed on the platform and relaunched with
+    /// no signal, the trip loads the timetable again before any fetch. The resume file kept the cancellations with their
+    /// feed time, so the timetable never offers either run back, through adoption or an offline refresh.
+    func testAnOfflineResumeNeverBringsBackACancelledRun() async throws {
+        let ids = ["060000_L..N01R", "061000_L..N01R"]
+        func run(_ trip: String, at seconds: Double) -> RideDeparture {
+            departure(at: seconds, key: RunKey(part: .subway, generation: "now", day: ServiceDay(value: 20270115), trip: 1,
+                                               match: Timetable.fnv1a(LiveTrain.key(trip)!)))
+        }
+        let runs = [run(ids[0], at: 600), run(ids[1], at: 1200)]
+        var cancelling = LiveTransit(schedule: FixedSchedule(runs, generation: "now"))
+        cancelling.set(SubwayFeed(updated: Grid.start + 30, trains: [],
+                                  cancelled: ids.map { LiveTrain(route: "L", calls: [], trip: $0, start: "20270115") }), for: "gtfs-l")
+        let clock = clock
+        let trip = TripGuide(option: mixedOption(run: runs[0].run, departs: Grid.start + 600), alternatives: [], destination: "Kent Ave",
+                             live: LiveTransit(schedule: FixedSchedule(runs, generation: "now")), control: rides,
+                             source: Answering(live: cancelling), clock: { clock.now })
+        trips.start(trip, routes: [2: Grid.routeA], navigator: .coast)
+        XCTAssertEqual(trip.aim?.departs, Grid.start + 600)
+        clock.now = Grid.start + 30
+        await trip.refresh()
+        clock.now = Grid.start + 60
+        trips.next()
+        XCTAssertEqual(trip.leg.kind, .ride)
+        XCTAssertNil(trip.boardedRun, "Both runs cancelled")
+        XCTAssertEqual(trip.leg.ride?.unserved, true)
+        // Underground: the feed goes stale and the next fetch brings nothing newer. The cancellations still hold.
+        clock.now = Grid.start + 400
+        trips.wakeUp()
+        await trips.fetching?.value
+        XCTAssertNil(trip.boardedRun, "A stale feed never brings a cancelled run back")
+        XCTAssertNil(trip.shownArrival(now: clock.now))
+
+        store.flush()
+        let saved = try XCTUnwrap(store.load(at: clock.now))
+        XCTAssertEqual(Set(saved.exclusions?.map(\.key) ?? []), Set(runs.compactMap(\.run)), "The cancellations are kept")
+
+        clock.now = Grid.start + 430
+        schedule = FixedSchedule(runs, generation: "now")
+        let reopened = makeSession()
+        reopened.loadResumable()
+        reopened.resume(control: rides, source: Unchanged())
+        await reopened.loading?.value
+        let resumed = try XCTUnwrap(reopened.guide)
+        XCTAssertNil(resumed.boardedRun, "The timetable can't bring a cancelled run back")
+        XCTAssertNil(resumed.shownArrival(now: clock.now))
+        XCTAssertEqual(resumed.leg.ride?.unserved, true)
+        XCTAssertNotEqual(watch.sent.last?.transit?.action, "Board")
+        clock.now = Grid.start + 460
+        await resumed.refresh()
+        XCTAssertNil(resumed.boardedRun, "Nor an offline refresh")
+        XCTAssertNil(resumed.shownArrival(now: clock.now))
+        reopened.close()
+    }
+
+    /// On a ride with no run left, the Lock Screen note never borrows a later ride's time.
+    func testAnUnservedRideNeverShowsALaterRidesTime() {
+        let only = RideDeparture(departs: Grid.start + 120, arrives: Grid.start + 480, source: .scheduled, route: "L", toward: "8 Av",
+                                 run: key("now", match: 1), calls: [], fetched: nil)
+        let later = RideDeparture(departs: Grid.start + 1200, arrives: Grid.start + 1500, source: .scheduled, route: "G",
+                                  toward: "Church Av", run: key("now", match: 7), calls: [], fetched: nil)
+        let base = mixedOption(walk: 3, run: key("now", match: 1), departs: Grid.start + 120)
+        guard case .ride(let first) = base.itinerary.steps[1] else { return XCTFail("The ride") }
+        var second = first
+        second.route = "G"
+        second.toward = "Church Av"
+        second.run = nil
+        second.scheduledDeparts = nil
+        second.scheduledArrives = nil
+        let option = TripOption(id: "two", kind: .transit,
+                                draft: Itinerary(steps: [base.itinerary.steps[0], .ride(first), .ride(second), base.itinerary.steps[2]],
+                                                 extraFares: 0))
+        let clock = clock
+        let trip = TripGuide(option: option, alternatives: [], destination: "Kent Ave",
+                             live: LiveTransit(schedule: FixedSchedule([only, later], generation: "now")), control: rides,
+                             source: NoLiveTimes(), clock: { clock.now })
+        trips.start(trip, routes: [3: Grid.routeA], navigator: .coast)
+        trips.next()
+        XCTAssertEqual(trip.leg.kind, .ride)
+        XCTAssertNil(trip.shownArrival(now: clock.now))
+        XCTAssertNil(trips.transitNote, "No time for a ride with no run")
+    }
+
+    func testARideWithoutCallsShowsNoStopCount() {
+        trips.start(guide(mixedOption(calls: false, shape: 199)), routes: [2: Grid.routeA], navigator: .coast)
+        trips.next()
+        XCTAssertEqual(watch.sent.last?.transit?.line, "L")
+        XCTAssertNil(watch.sent.last?.transit?.stops, "No number without the timetable's calls")
+        XCTAssertNil(watch.sent.last?.transit?.stopsLeft)
         drive([TripFix(spot: Grid.spot(400, 1010), accuracy: 30, time: Grid.start + 60)])
         XCTAssertEqual(trips.stopsPassed, 0, "Nothing to count")
         XCTAssertNil(watch.sent.last?.transit?.stopsLeft)
+    }
+
+    /// §3.7.3 item 4: the line's drawing has 200 points and the ride three stops. Stops come from the ride's calls, so
+    /// a fix on the drawing near the start counts nothing, and one at the next stop counts one.
+    func testTwoHundredPointShapeStillCountsThreeStops() throws {
+        let trip = guide(mixedOption(shape: 200))
+        trips.start(trip, routes: [2: Grid.routeA], navigator: .coast)
+        trips.next()
+        let ride = try XCTUnwrap(trip.leg.ride)
+        XCTAssertEqual(ride.path.count, 201)
+        XCTAssertEqual(ride.stops, 3)
+        XCTAssertNil(watch.sent.last?.transit?.stopsLeft, "No fix yet: nothing counted, nothing guessed")
+        drive([TripFix(spot: Grid.spot(30, 1005), accuracy: 30, time: Grid.start + 30)])
+        XCTAssertEqual(trips.stopsPassed, 0, "The drawing's points aren't stops")
+        XCTAssertNil(watch.sent.last?.transit?.stopsLeft)
+        drive([TripFix(spot: Grid.spot(400, 1010), accuracy: 30, time: Grid.start + 60)])
+        XCTAssertEqual(trips.stopsPassed, 1)
+        XCTAssertEqual(watch.sent.last?.transit?.stopsLeft, 2)
+        XCTAssertEqual(watch.sent.last?.transit?.arrives, trip.shownArrival(now: clock.now)?.arrives,
+                       "Aboard, the Watch shows the arrival")
+        XCTAssertNotNil(watch.sent.last?.transit?.arrives)
     }
 
     /// RidesWatch M1: underground there are no fixes and nothing republishes. The train leg names the stop to get off
@@ -1023,6 +1325,86 @@ final class TripSessionTests: XCTestCase {
         XCTAssertNotNil(reopened.follower)
         XCTAssertEqual(location.starts.last, .street)
         XCTAssertEqual(reopened.guide?.legs.map(\.kind), [.walk, .ride, .skate])
+    }
+
+    /// §3.7.3 item 6: a resume file from before S21 has no run, source, calls or exit. It still decodes, and the trip
+    /// resumes on the plan's averages.
+    func testResumeOldSnapshotWithoutRuns() async throws {
+        trips.start(guide(mixedOption(run: key("old", match: 7), departs: Grid.start + 180)), routes: [2: Grid.routeA], navigator: .coast)
+        store.flush()
+        let url = try XCTUnwrap(store.url)
+        // Strip every S21 field, as an older build wrote it.
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        json["steps"] = try XCTUnwrap(json["steps"] as? [[String: Any]]).map { step in
+            step.mapValues { value in
+                guard var fields = (value as? [String: Any])?["_0"] as? [String: Any] else { return value }
+                for key in ["run", "source", "calls", "scheduledDeparts", "scheduledArrives", "entrance"] { fields[key] = nil }
+                return ["_0": fields]
+            }
+        }
+        let old = try JSONSerialization.data(withJSONObject: json)
+        XCTAssertFalse(String(decoding: old, as: UTF8.self).contains("calls"))
+        try old.write(to: url)
+
+        schedule = FixedSchedule([departure(at: 300, key: key("new", match: 7))], generation: "new")
+        let reopened = makeSession()
+        reopened.loadResumable()
+        let snapshot = try XCTUnwrap(reopened.resumable, "An old file decodes")
+        guard case .ride(let saved) = snapshot.steps[1] else { return XCTFail("The ride") }
+        XCTAssertNil(saved.run)
+        XCTAssertNil(saved.calls)
+        rides.recording = nil
+        reopened.resume(control: rides, source: NoLiveTimes())
+        await reopened.loading?.value
+        let ride = try XCTUnwrap(reopened.guide?.legs[1].ride)
+        XCTAssertNil(ride.stops, "No calls in an older file, so no count is guessed from the drawing")
+        XCTAssertNil(ride.run, "Nothing to find again without a saved run")
+        XCTAssertEqual(ride.source, .scheduled)
+        XCTAssertEqual(reopened.guide?.index, 0)
+    }
+
+    /// §3.7.3 item 6: the timetable changed generation while Coast was closed. The saved run is found again by its match
+    /// key on the same day, not by a run at the same time; without that key, by the line and stop pair at the time.
+    func testResumeAcrossGenerations() async throws {
+        trips.start(guide(mixedOption(run: key("old", match: 7), departs: Grid.start + 180)), routes: [2: Grid.routeA], navigator: .coast)
+        store.flush()
+        let decoy = departure(at: 180, key: key("new", match: 9))
+        schedule = FixedSchedule([decoy, departure(at: 240, key: key("new", match: 7))], generation: "new")
+        var reopened = makeSession()
+        reopened.loadResumable()
+        rides.recording = nil
+        reopened.resume(control: rides, source: NoLiveTimes())
+        await reopened.loading?.value
+        var ride = try XCTUnwrap(reopened.guide?.legs[1].ride)
+        XCTAssertEqual(ride.run?.generation, "new")
+        XCTAssertEqual(ride.run?.match, 7, "The same run, by its match key")
+        XCTAssertEqual(ride.scheduledDeparts, Grid.start + 240, "Its new time, not the decoy's at the old time")
+        XCTAssertEqual(reopened.guide?.aim, TripGuide.Aim(leg: 1, departs: Grid.start + 180, trip: nil, source: .scheduled),
+                       "The guide aims for the first run it can catch, scheduled")
+        XCTAssertEqual(reopened.guide?.legs[1].ride?.calls.count, 4, "The saved calls came back")
+
+        // The new generation lost the key: the line and stop pair at the saved time.
+        trips.start(guide(mixedOption(run: key("old", match: 7), departs: Grid.start + 180)), routes: [2: Grid.routeA], navigator: .coast)
+        store.flush()
+        schedule = FixedSchedule([departure(at: 150, key: key("new", match: 3)), departure(at: 200, key: key("new", match: 9))],
+                                 generation: "new")
+        reopened = makeSession()
+        reopened.loadResumable()
+        reopened.resume(control: rides, source: NoLiveTimes())
+        await reopened.loading?.value
+        ride = try XCTUnwrap(reopened.guide?.legs[1].ride)
+        XCTAssertEqual(ride.run?.match, 3, "The first run from a minute before the saved time")
+        XCTAssertEqual(ride.scheduledDeparts, Grid.start + 150)
+    }
+
+    private func key(_ generation: String, match: UInt64) -> RunKey {
+        RunKey(part: .subway, generation: generation, day: ServiceDay(value: 20270115), trip: UInt32(match), match: match)
+    }
+
+    /// A scheduled L run from Bedford Av, `seconds` after the start.
+    private func departure(at seconds: Double, key: RunKey) -> RideDeparture {
+        RideDeparture(departs: Grid.start + seconds, arrives: Grid.start + seconds + 360, source: .scheduled, route: "L", toward: "8 Av",
+                      run: key, calls: [], fetched: nil)
     }
 
     /// Release20-Bluetooth M2: Resume asks to follow the trip again, not to record. On a skate leg with the board on,
@@ -1375,6 +1757,92 @@ final class TripSessionTests: XCTestCase {
         XCTAssertTrue(watch.sent.allSatisfy { $0.workout == nil })
     }
 
+    /// A trip started in Demo opens no workout, but Demo doesn't fix the trip's choice: resumed after leaving Demo,
+    /// after a kill, it follows the rider's own setting.
+    func testADemoStartDoesntFixTheTripsWorkoutChoice() async throws {
+        demo = true
+        trips.start(guide(skateOption()), routes: [0: Grid.routeA], navigator: .coast)
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(workouts.asked, 0, "Demo asks nothing of HealthKit")
+        XCTAssertNil(trips.watchNote, "and says nothing of a Watch")
+        clock.now += 60
+        demo = false
+        let reopened = makeSession()
+        reopened.loadResumable()
+        reopened.resume(control: rides, source: NoLiveTimes())
+        await settle { workouts.started.count == 1 }
+        XCTAssertEqual(workouts.started.count, 1, "The rider's setting, On, now applies")
+    }
+
+    // MARK: The Watch's answer (R3)
+
+    /// The Watch says the trip's workout couldn't start, as when Health is refused on the Watch: the phone stops
+    /// promising turns with the wrist down, says so in the one line, and sends no more keep-alives.
+    func testAWatchThatRefusesTheWorkoutFallsBackWithOneLine() async throws {
+        let trip = guide(mixedOption(walk: 30))
+        trips.start(trip, routes: [:], navigator: .coast)
+        await settle { !workouts.started.isEmpty }
+        let attempt = try XCTUnwrap(watch.sent.last?.attempt)
+        trips.watchWorkout(WatchWorkoutAck(state: .refused, trip: UUID(), attempt: attempt, at: clock.now))
+        XCTAssertNil(trips.watchNote, "Another trip's answer")
+        trips.watchWorkout(WatchWorkoutAck(state: .refused, trip: trip.id, attempt: attempt + 1, at: clock.now))
+        XCTAssertNil(trips.watchNote, "Another attempt's answer")
+        trips.watchWorkout(WatchWorkoutAck(state: .refused, trip: trip.id, attempt: attempt, at: clock.now))
+        XCTAssertEqual(trips.watchNote, TripSession.watchOpenNote)
+        clock.now += 60
+        trips.next()
+        let last = try XCTUnwrap(watch.sent.last)
+        XCTAssertNil(last.workout, "Nothing for the Watch to hold")
+        XCTAssertNotEqual(trips.wakeAt, last.sentAt + WatchNav.keepAlive, "No keep-alive")
+    }
+
+    /// `startWatchApp` can answer false for a Watch that is only slow to launch. The Watch's word that the workout runs
+    /// wins: the line goes and the packets hold the workout again. Only an answer naming this trip and attempt counts:
+    /// one naming no trip, even within the launch's window, could be another trip's.
+    func testAWatchThatSaysItsWorkoutRunsOverridesALaunchFailure() async throws {
+        workouts.starts = false
+        let trip = guide(skateOption())
+        trips.start(trip, routes: [0: Grid.routeA], navigator: .coast)
+        await settle { trips.watchNote != nil }
+        // The attempt the Watch heard, in the packets sent before the launch answered.
+        let attempt = try XCTUnwrap(watch.sent.compactMap(\.attempt).last)
+        trips.watchWorkout(WatchWorkoutAck(state: .running, trip: nil, attempt: nil, at: clock.now + 5))
+        XCTAssertEqual(trips.watchNote, TripSession.watchOpenNote, "An anonymous answer within the window changes nothing")
+        trips.watchWorkout(WatchWorkoutAck(state: .running, trip: trip.id, attempt: nil, at: clock.now + 5))
+        XCTAssertEqual(trips.watchNote, TripSession.watchOpenNote, "Nor one without its attempt")
+        trips.watchWorkout(WatchWorkoutAck(state: .running, trip: trip.id, attempt: attempt, at: clock.now + 5))
+        XCTAssertNil(trips.watchNote)
+        drive(Grid.fixes([(0, 0), (10, 0)]))
+        XCTAssertEqual(watch.sent.last?.workout, true)
+    }
+
+    /// The Watch's word can come before `startWatchApp` answers. A late false then changes nothing.
+    func testALateLaunchFailureDoesntOverrideTheWatchsWord() async throws {
+        workouts.answersLater = true
+        let trip = guide(skateOption())
+        trips.start(trip, routes: [0: Grid.routeA], navigator: .coast)
+        await settle { workouts.unanswered == 1 }
+        let attempt = try XCTUnwrap(watch.sent.last?.attempt)
+        trips.watchWorkout(WatchWorkoutAck(state: .running, trip: trip.id, attempt: attempt, at: clock.now))
+        workouts.answer(false)
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(trips.watchNote)
+        drive(Grid.fixes([(0, 0), (10, 0)]))
+        XCTAssertEqual(watch.sent.last?.workout, true)
+    }
+
+    /// With the setting off the phone never asked, so no answer from the Watch turns a workout on.
+    func testAWatchAnswerWithoutALaunchChangesNothing() async throws {
+        tracksTrips = false
+        let trip = guide(skateOption())
+        trips.start(trip, routes: [0: Grid.routeA], navigator: .coast)
+        let note = trips.watchNote
+        trips.watchWorkout(WatchWorkoutAck(state: .running, trip: trip.id, attempt: nil, at: clock.now))
+        XCTAssertEqual(trips.watchNote, note)
+        drive(Grid.fixes([(0, 0), (10, 0)]))
+        XCTAssertNil(watch.sent.last?.workout)
+    }
+
     /// With the trip's workout off, the ride the guide starts for a skate leg is the trip's: "Start with iPhone rides"
     /// mustn't open a Watch workout for it. With no trip, a ride is the rider's own.
     func testAGuidedRideOnATripWithoutWorkoutsOpensNoWatchWorkout() async {
@@ -1391,6 +1859,126 @@ final class TripSessionTests: XCTestCase {
         trips.start(guide(skateOption()), routes: [0: Grid.routeA], navigator: .coast)
         await settle { !workouts.started.isEmpty }
         XCTAssertFalse(trips.guidedRideWithoutWorkout, "The trip's own workout: the ride's launch just reuses it")
+    }
+
+    /// With the trip's workouts off, the guide's ride carries that choice in every packet, through a
+    /// reconnect, a relaunched Watch and the trip's end, so neither the phone's launcher nor the Watch's own join starts
+    /// a workout for it. A ride the rider starts on their own stays theirs.
+    func testATripRideWithoutWorkoutsPassesNeitherWatchGate() throws {
+        tracksTrips = false
+        trips.start(guide(skateOption()), routes: [0: Grid.routeA], navigator: .coast)
+        XCTAssertTrue(trips.guidedRideWithoutWorkout)
+        var settings = WatchDashboard()
+        settings.startsWithPhoneRide = true
+        let ride = clock.now
+        func packet(_ at: Date, ride: Date) -> WatchPacket {
+            var packet = WatchPacket(sentAt: at, connected: true, recording: true, dashboard: settings, setup: "", readings: [:],
+                                     rideStart: ride)
+            trips.stampRide(&packet)
+            return try! JSONDecoder().decode(WatchPacket.self, from: JSONEncoder().encode(packet))
+        }
+        func passes(_ packet: WatchPacket, at now: Date) -> (phone: Bool, watch: Bool) {
+            var launcher = WatchAutoStart(), link = WatchRideLink()
+            return (launcher.launches(for: packet, at: now),
+                    link.observe(packet, at: now, workoutRunning: false, foreground: true) == .startWorkout)
+        }
+        let first = packet(clock.now, ride: ride)
+        XCTAssertEqual(first.rideWorkout, false)
+        XCTAssertTrue(passes(first, at: clock.now) == (false, false), "Neither gate starts a workout")
+        clock.now += 30
+        XCTAssertTrue(passes(packet(clock.now, ride: ride), at: clock.now) == (false, false), "A reconnect's fresh packet")
+        trips.end()
+        trips.close()
+        clock.now += 30
+        XCTAssertTrue(passes(packet(clock.now, ride: ride), at: clock.now) == (false, false), "The ride records on after the trip")
+
+        let own = packet(clock.now, ride: clock.now - 5)
+        XCTAssertNil(own.rideWorkout)
+        XCTAssertTrue(passes(own, at: clock.now) == (true, true), "The rider's own ride joins as before")
+    }
+
+    /// With trip workouts Off, the guide's start is still waiting for its reading when the rider
+    /// taps "I've arrived", or closes the trip. The ride's first packet comes after that and still carries Off through
+    /// both Watch gates. A ride the rider then starts by hand joins as before.
+    func testAGuideStartThatLandsAfterArrivalStillCarriesWorkoutsOff() async throws {
+        tracksTrips = false
+        var settings = WatchDashboard()
+        settings.startsWithPhoneRide = true
+        func packet(ride: Date) -> WatchPacket {
+            var packet = WatchPacket(sentAt: clock.now, connected: true, recording: true, dashboard: settings, setup: "", readings: [:],
+                                     rideStart: ride)
+            trips.stampRide(&packet)
+            return try! JSONDecoder().decode(WatchPacket.self, from: JSONEncoder().encode(packet))
+        }
+        func passes(_ packet: WatchPacket) -> (phone: Bool, watch: Bool) {
+            var launcher = WatchAutoStart(), link = WatchRideLink()
+            return (launcher.launches(for: packet, at: clock.now),
+                    link.observe(packet, at: clock.now, workoutRunning: false, foreground: true) == .startWorkout)
+        }
+        for closes in [false, true] {
+            rides.startWaits = true
+            let trip = guide(skateOption())
+            trips.start(trip, routes: [0: Grid.routeA], navigator: .coast)
+            XCTAssertTrue(rides.awaitingMileage)
+            trips.next()
+            XCTAssertEqual(trip.state, .arrived)
+            if closes { trips.close() }
+            clock.now += 3
+            rides.land()
+            // The board publishes the ride's first packet before the trip hears the start landed.
+            let first = packet(ride: clock.now)
+            XCTAssertEqual(first.rideWorkout, false, closes ? "Closed first" : "Arrived first")
+            XCTAssertTrue(passes(first) == (false, false), "Neither gate starts a workout")
+            await settle { !rides.awaitingMileage }
+            clock.now += 30
+            XCTAssertTrue(passes(packet(ride: first.rideStart!)) == (false, false), "Nor a later packet of that ride")
+            trips.close()
+
+            rides.startWaits = false
+            clock.now += 60
+            let own = packet(ride: clock.now)
+            XCTAssertNil(own.rideWorkout)
+            XCTAssertTrue(passes(own) == (true, true), "The rider's own ride joins as before")
+            rides.recording = nil
+            clock.now += 60
+        }
+    }
+
+    /// The guide's start fails after the trip closed, as the board lets a start's reading
+    /// come only within 6 s. A ride the rider starts by hand soon after is theirs and joins; so is a new trip's ride
+    /// with workouts On, started while the old start was still waiting.
+    func testAFailedGuideStartNeverMarksTheNextRide() async throws {
+        var settings = WatchDashboard()
+        settings.startsWithPhoneRide = true
+        func packet(ride: Date) -> WatchPacket {
+            var packet = WatchPacket(sentAt: clock.now, connected: true, recording: true, dashboard: settings, setup: "", readings: [:],
+                                     rideStart: ride)
+            trips.stampRide(&packet)
+            return packet
+        }
+        tracksTrips = false
+        rides.startWaits = true
+        trips.start(guide(skateOption()), routes: [0: Grid.routeA], navigator: .coast)
+        XCTAssertTrue(rides.awaitingMileage)
+        trips.next()
+        trips.close()
+        clock.now += 6
+        rides.awaitingMileage = false
+        clock.now += 6
+        XCTAssertNil(packet(ride: clock.now).rideWorkout, "The rider's own ride, after the guide's start failed")
+
+        clock.now += 60
+        trips.start(guide(skateOption()), routes: [0: Grid.routeA], navigator: .coast)
+        XCTAssertTrue(rides.awaitingMileage)
+        trips.end()
+        trips.close()
+        tracksTrips = true
+        rides.awaitingMileage = false
+        clock.now += 2
+        trips.start(guide(skateOption()), routes: [0: Grid.routeA], navigator: .coast)
+        clock.now += 1
+        rides.land()
+        XCTAssertNil(packet(ride: clock.now).rideWorkout, "A new trip with workouts On")
     }
 
     /// A trip's last packet holds no place, even mid-train: no line, position, distance or station.
@@ -1563,6 +2151,40 @@ final class TripSessionTests: XCTestCase {
         XCTAssertEqual(host.updates.count, 1, "At most once a second")
         activity.update(next, at: Grid.start + 2.5 + TripActivity.freshFor - 9)
         XCTAssertEqual(host.updates.count, 2, "Refreshed before it goes stale")
+    }
+
+    /// a live transit time on the Lock Screen goes stale when its feed does, not at the trip's
+    /// deadline. A turn keeps its 30 s; with no live time the deadline applies as before.
+    func testALiveTransitNoteGoesStaleWithItsFeed() {
+        let leg = TripAttributes.ContentState(phase: .leg, symbol: "tram.fill", text: "Board the L", note: "Arrive 2:15 AM · live")
+        let deadline = Grid.start + 3600, expires = Grid.start + 200
+        XCTAssertEqual(TripActivity.staleDate(leg, at: Grid.start, deadline: deadline, liveUntil: expires), expires)
+        XCTAssertEqual(TripActivity.staleDate(leg, at: Grid.start, deadline: deadline, liveUntil: nil), deadline)
+        XCTAssertEqual(TripActivity.staleDate(leg, at: Grid.start, deadline: nil, liveUntil: expires), expires)
+        let turn = TripAttributes.ContentState(phase: .turn, symbol: "arrow.up", distance: "200 ft", text: "Go")
+        XCTAssertEqual(TripActivity.staleDate(turn, at: Grid.start, deadline: deadline, liveUntil: expires), Grid.start + TripActivity.freshFor)
+
+        // Same text, but the feed's expiry is now sooner than the stale date showing: updated at once.
+        let activity = TripActivity(host: host, ride: nil)
+        activity.start(leg, at: Grid.start, deadline: deadline)
+        activity.update(leg, at: Grid.start + 5, deadline: deadline, liveUntil: expires)
+        XCTAssertEqual(host.staleDates.last ?? nil, expires)
+    }
+
+    /// A turn carries the live transit note too, so it goes stale at the sooner of its
+    /// 30 s and the feed's expiry, never showing the note past it. A feed already expired leaves one second.
+    func testATurnWithALiveNoteGoesStaleWithItsFeedToo() {
+        let turn = TripAttributes.ContentState(phase: .turn, symbol: "arrow.up", distance: "200 ft", text: "Go", note: "L 1:45 AM · live")
+        let deadline = Grid.start + 3600, expires = Grid.start + 12
+        XCTAssertEqual(TripActivity.staleDate(turn, at: Grid.start, deadline: deadline, liveUntil: expires), expires)
+        XCTAssertEqual(TripActivity.staleDate(turn, at: Grid.start, deadline: nil, liveUntil: expires), expires)
+        XCTAssertEqual(TripActivity.staleDate(turn, at: Grid.start, deadline: deadline, liveUntil: Grid.start - 5), Grid.start + 1)
+        XCTAssertEqual(TripActivity.staleDate(turn, at: Grid.start, deadline: Grid.start + 8, liveUntil: expires), Grid.start + 8)
+
+        let activity = TripActivity(host: host, ride: nil)
+        activity.start(turn, at: Grid.start, deadline: deadline)
+        activity.update(turn, at: Grid.start + 2, deadline: deadline, liveUntil: expires)
+        XCTAssertEqual(host.staleDates.last ?? nil, expires, "Sent at once")
     }
 }
 

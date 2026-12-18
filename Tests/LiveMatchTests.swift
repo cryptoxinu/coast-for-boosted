@@ -1,6 +1,12 @@
 import XCTest
 @testable import Coast
 
+/// The relay's one answer, every time.
+private struct Answers: LiveSource {
+    let live: LiveTransit
+    func update(_ current: LiveTransit, for rides: [TransitRide], at now: Date) async -> LiveTransit { live }
+}
+
 /// Live runs matched to timetable runs.
 final class LiveMatchTests: XCTestCase {
     typealias F = TransitFixtures
@@ -126,6 +132,338 @@ final class LiveMatchTests: XCTestCase {
         guard case .at(let run) = state.departure(for: ride, after: now + 120, now: now) else { return XCTFail("No run") }
         XCTAssertEqual(run.departs, F.at(sunday, "01:57:30"), "The cancelled 01:45:30 isn't offered")
         XCTAssertEqual(run.source, .scheduled)
+    }
+
+    /// A current feed cancels the night's last two runs. With no later service, the guide's countdown
+    /// must not bring the plan's saved 01:45:30 back as a scheduled fallback, with or without the timetable loaded, and
+    /// on the platform the guide drops it. Missing data still falls back to it.
+    @MainActor
+    func testACancelledRunNeverComesBackAsTheGuidesFallback() async throws {
+        let map = try lMap(), ride = try lRide(map)
+        let now = F.at(sunday, "01:35")
+        XCTAssertEqual(ride.scheduledDeparts, F.at(sunday, "01:45:30"))
+        let cancelled = ["01:45:30", "01:57:30"].map { train($0, late: 0) }
+        for schedule in [map, nil] as [TransitMap?] {
+            var feed = LiveTransit(schedule: schedule)
+            feed.set(SubwayFeed(updated: now, trains: [], cancelled: cancelled), for: "gtfs-l")
+            let board = TripTiming.board(for: ride, live: feed, reaching: now + 120, now: now)
+            XCTAssertEqual(board.departures, [], "Cancelled by a current feed, \(schedule == nil ? "before" : "with") the timetable")
+        }
+        let unknown = TripTiming.board(for: ride, live: LiveTransit(), reaching: now + 120, now: now)
+        XCTAssertEqual(unknown.departures.map(\.departs), [F.at(sunday, "01:45:30")], "No data: the saved run, labeled scheduled")
+        XCTAssertEqual(unknown.departures.first?.source, .scheduled)
+        var stale = LiveTransit()
+        stale.set(SubwayFeed(updated: now - 600, trains: [], cancelled: cancelled), for: "gtfs-l")
+        XCTAssertEqual(TripTiming.board(for: ride, live: stale, reaching: now + 120, now: now).departures.count, 1,
+                       "A feed too old to trust proves nothing")
+
+        // Waiting on the platform for the 01:45:30 when the feed cancels it: the guide stops counting on it.
+        let walk = TransitMove(from: F.bedford, to: ride.from.spot, toward: "Bedford Av", miles: 0.05, minutes: 1, walking: true)
+        let option = TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [.move(walk), .ride(ride)], extraFares: 0))
+        var cancelling = LiveTransit(schedule: map)
+        cancelling.set(SubwayFeed(updated: now + 60, trains: [], cancelled: cancelled), for: "gtfs-l")
+        var time = now
+        let trip = TripGuide(option: option, alternatives: [], destination: "Union Sq", live: LiveTransit(schedule: map), control: FollowRides(),
+                             source: Answers(live: cancelling), clock: { time })
+        trip.begin()
+        time = now + 60
+        trip.next()
+        XCTAssertEqual(trip.boardedRun?.departs, F.at(sunday, "01:45:30"))
+        await trip.refresh()
+        XCTAssertNil(trip.boardedRun, "No run left to wait for")
+        XCTAssertNotEqual(trip.scheduledArrival, F.at(sunday, "01:54:30"), "Nor its arrival")
+        XCTAssertNotEqual(trip.shownArrival(now: time)?.departs, F.at(sunday, "01:45:30"))
+    }
+
+    /// The same last-service night, but the feed cancels both runs while the rider walks,
+    /// before Next. The aim and the approach note let the cancelled 01:45:30 go at once. At the platform there is no
+    /// run: the leg forgets that run's key, calls, times and sign, so no time to board by is shown, saved or brought back
+    /// by a refresh. When the feed cancels only the 01:45:30, the rider is aimed at and boards the 01:57:30.
+    @MainActor
+    func testACancellationBeforeNextLeavesNoRunToBoard() async throws {
+        let map = try lMap(), ride = try lRide(map)
+        let now = F.at(sunday, "01:35")
+        let walk = TransitMove(from: F.bedford, to: ride.from.spot, toward: "Bedford Av", miles: 0.05, minutes: 1, walking: true)
+        let option = TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [.move(walk), .ride(ride)], extraFares: 0))
+        func walked(cancelling runs: [String]) async -> TripGuide {
+            var cancelling = LiveTransit(schedule: map)
+            cancelling.set(SubwayFeed(updated: now + 30, trains: [], cancelled: runs.map { train($0, late: 0) }), for: "gtfs-l")
+            var time = now
+            let trip = TripGuide(option: option, alternatives: [], destination: "Union Sq", live: LiveTransit(schedule: map), control: FollowRides(),
+                                 source: Answers(live: cancelling), clock: { time })
+            trip.begin()
+            XCTAssertEqual(trip.aim?.departs, F.at(sunday, "01:45:30"))
+            time = now + 30
+            await trip.refresh()
+            time = now + 60
+            trip.next()
+            return trip
+        }
+
+        let none = await walked(cancelling: ["01:45:30", "01:57:30"])
+        XCTAssertNil(none.boardedRun, "No run left to board")
+        XCTAssertNil(none.shownArrival(now: none.now), "No time to board by")
+        XCTAssertNotEqual(none.scheduledArrival, F.at(sunday, "01:54:30"), "Nor the cancelled run's arrival")
+        let forgotten = try XCTUnwrap(none.leg.ride)
+        XCTAssertNil(forgotten.run, "The cancelled run's key is gone")
+        XCTAssertNil(forgotten.scheduledDeparts)
+        XCTAssertNil(forgotten.scheduledArrives)
+        XCTAssertNil(forgotten.departs)
+        XCTAssertEqual(forgotten.calls, [])
+        guard case .ride(let saved) = none.option.itinerary.steps[1] else { return XCTFail("The ride step") }
+        XCTAssertNil(saved.scheduledDeparts, "The resume file can't bring it back")
+        XCTAssertNil(TripGuide.planned(saved))
+        await none.refresh()
+        XCTAssertNil(none.boardedRun, "A later refresh finds nothing either")
+        XCTAssertNil(none.shownArrival(now: none.now))
+
+        let later = await walked(cancelling: ["01:45:30"])
+        XCTAssertEqual(later.boardedRun?.departs, F.at(sunday, "01:57:30"), "The next run that runs")
+        XCTAssertEqual(later.shownArrival(now: later.now)?.departs, F.at(sunday, "01:57:30"))
+        XCTAssertEqual(later.leg.ride?.scheduledDeparts, F.at(sunday, "01:57:30"))
+    }
+
+    /// The feed cancels the aimed 01:45:30 while the rider is still on
+    /// the way. Before Next the aim gives way to the next run that runs, so the step's sign and times and the note
+    /// name one train, and with none it is dropped rather than kept for the note.
+    @MainActor
+    func testACancelledAimGivesWayBeforeTheRiderArrives() async throws {
+        let map = try lMap(), ride = try lRide(map)
+        let now = F.at(sunday, "01:35")
+        let walk = TransitMove(from: F.bedford, to: ride.from.spot, toward: "Bedford Av", miles: 0.05, minutes: 1, walking: true)
+        let option = TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [.move(walk), .ride(ride)], extraFares: 0))
+        for (runs, next) in [(["01:45:30"], F.at(sunday, "01:57:30")), (["01:45:30", "01:57:30"], nil)] as [([String], Date?)] {
+            var cancelling = LiveTransit(schedule: map)
+            cancelling.set(SubwayFeed(updated: now + 30, trains: [], cancelled: runs.map { train($0, late: 0) }), for: "gtfs-l")
+            var time = now
+            let trip = TripGuide(option: option, alternatives: [], destination: "Union Sq", live: LiveTransit(schedule: map), control: FollowRides(),
+                                 source: Answers(live: cancelling), clock: { time })
+            trip.begin()
+            time = now + 30
+            await trip.refresh()
+            XCTAssertEqual(trip.aimedRun?.departs, next, "Cancelled \(runs)")
+            XCTAssertEqual(trip.board(for: 1, now: time)?.departures.first?.departs, next, "The step's times name the same run")
+            let cancelled = F.at(sunday, "01:45:30").formatted(date: .omitted, time: .shortened)
+            let then = next.map { " · next \($0.formatted(date: .omitted, time: .shortened)) · scheduled" } ?? ""
+            XCTAssertEqual(trip.takeNotice(now: time)?.text, "The \(cancelled) L is cancelled" + then, "Said")
+            XCTAssertNil(trip.takeNotice(now: time), "Once")
+        }
+    }
+
+    /// The aimed live 01:45:30 is listed again, but now skips
+    /// Bedford Av. Before it is due, the aim moves to the 01:57:30, and Next boards that, never the train that won't stop.
+    @MainActor
+    func testATrainThatNowSkipsTheStopIsNeverBoarded() async throws {
+        let map = try lMap(), ride = try lRide(map)
+        let now = F.at(sunday, "01:35")
+        let leaves = F.at(sunday, "01:46:30")
+        let skipping = try feed(now + 30, [entity(trip: "AFA23GEN-L047-Sunday-00_\(northKey("01:45:30"))21R", start: "20261220",
+                                                  [stopUpdate("L08N", leaves, skipped: true), stopUpdate("L06N", leaves + 180), stopUpdate("L03N", leaves + 360)])])
+        var later = LiveTransit(schedule: map)
+        later.set(skipping, for: "gtfs-l")
+        let walk = TransitMove(from: F.bedford, to: ride.from.spot, toward: "Bedford Av", miles: 0.05, minutes: 1, walking: true)
+        let option = TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [.move(walk), .ride(ride)], extraFares: 0))
+        var time = now
+        let trip = TripGuide(option: option, alternatives: [], destination: "Union Sq", live: live(map, [train("01:45:30")], updated: now),
+                             control: FollowRides(), source: Answers(live: later), clock: { time })
+        trip.begin()
+        XCTAssertEqual(trip.aim?.departs, leaves)
+        XCTAssertEqual(trip.aim?.source, .live)
+        time = now + 30
+        await trip.refresh()
+        XCTAssertEqual(trip.aimedRun?.departs, F.at(sunday, "01:57:30"), "The train won't stop: the next one")
+        time = now + 60
+        trip.next()
+        XCTAssertEqual(trip.boardedRun?.departs, F.at(sunday, "01:57:30"))
+        XCTAssertEqual(trip.shownArrival(now: time)?.departs, F.at(sunday, "01:57:30"))
+
+        // Already on the platform, waiting for the scheduled 01:45:30, when the feed shows its train skipping Bedford Av.
+        var waitTime = now
+        let waiting = TripGuide(option: option, alternatives: [], destination: "Union Sq", live: LiveTransit(schedule: map),
+                                control: FollowRides(), source: Answers(live: later), clock: { waitTime })
+        waiting.begin()
+        waitTime = now + 20
+        waiting.next()
+        XCTAssertEqual(waiting.boardedRun?.departs, F.at(sunday, "01:45:30"))
+        waitTime = now + 60
+        await waiting.refresh()
+        XCTAssertEqual(waiting.boardedRun?.departs, F.at(sunday, "01:57:30"), "The train won't stop for the rider waiting for it")
+    }
+
+    /// The rider taps Next at 01:35:20 while the live 01:46:30 is listed, so the run they wait for is
+    /// live. The next feed shows that train skipping Bedford Av but still calling at Union Sq. The wait moves to the
+    /// 01:57:30, and the skipping train's exit call never relabels the departure dropped.
+    @MainActor
+    func testALiveWaitWhoseTrainSkipsTheStopMovesOn() async throws {
+        let map = try lMap(), ride = try lRide(map)
+        let now = F.at(sunday, "01:35")
+        let leaves = F.at(sunday, "01:46:30")
+        let skipping = try feed(now + 60, [entity(trip: "AFA23GEN-L047-Sunday-00_\(northKey("01:45:30"))21R", start: "20261220",
+                                                  [stopUpdate("L08N", leaves, skipped: true), stopUpdate("L06N", leaves + 180), stopUpdate("L03N", leaves + 360)])])
+        var later = LiveTransit(schedule: map)
+        later.set(skipping, for: "gtfs-l")
+        let walk = TransitMove(from: F.bedford, to: ride.from.spot, toward: "Bedford Av", miles: 0.05, minutes: 1, walking: true)
+        let option = TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [.move(walk), .ride(ride)], extraFares: 0))
+        var time = now
+        let trip = TripGuide(option: option, alternatives: [], destination: "Union Sq", live: live(map, [train("01:45:30")], updated: now),
+                             control: FollowRides(), source: Answers(live: later), clock: { time })
+        trip.begin()
+        time = now + 20
+        trip.next()
+        XCTAssertEqual(trip.boardedRun?.departs, leaves)
+        XCTAssertEqual(trip.boardedRun?.source, .live, "Waiting for the live train")
+        time = now + 60
+        await trip.refresh()
+        XCTAssertEqual(trip.boardedRun?.departs, F.at(sunday, "01:57:30"), "The train won't stop for the rider waiting for it")
+        XCTAssertEqual(trip.boardedRun?.source, .scheduled)
+        XCTAssertNotEqual(trip.boardedRun?.arrives, leaves + 360, "Never the skipping train's arrival")
+        XCTAssertEqual(trip.shownArrival(now: time)?.departs, F.at(sunday, "01:57:30"))
+        XCTAssertNotEqual(trip.rideArrival(now: time), leaves + 360, "No exit time from the dropped train")
+
+        // The same explicit skip a minute before the train is due: SKIPPED says the train passes
+        // the station, which can't mean it left early with the rider, so the wait still moves on.
+        var late = LiveTransit(schedule: map)
+        late.set(try feed(leaves - 60, [entity(trip: "AFA23GEN-L047-Sunday-00_\(northKey("01:45:30"))21R", start: "20261220",
+                                               [stopUpdate("L08N", leaves, skipped: true), stopUpdate("L06N", leaves + 180), stopUpdate("L03N", leaves + 360)])]),
+                 for: "gtfs-l")
+        var nearTime = now
+        let near = TripGuide(option: option, alternatives: [], destination: "Union Sq", live: live(map, [train("01:45:30")], updated: now),
+                             control: FollowRides(), source: Answers(live: late), clock: { nearTime })
+        near.begin()
+        nearTime = now + 20
+        near.next()
+        nearTime = leaves - 60
+        await near.refresh()
+        XCTAssertEqual(near.boardedRun?.departs, F.at(sunday, "01:57:30"), "An explicit skip moves the wait on even near its time")
+        XCTAssertNotEqual(near.boardedRun?.arrives, leaves + 360, "Never the skipping train's arrival")
+
+        // A minute before it's due, the Bedford call is simply gone, with no SKIPPED: the train may have left early with
+        // the rider aboard, so the wait stands and `noteMissed` decides from where the rider is.
+        var gone = LiveTransit(schedule: map)
+        gone.set(try feed(leaves - 60, [entity(trip: "AFA23GEN-L047-Sunday-00_\(northKey("01:45:30"))21R", start: "20261220",
+                                               [stopUpdate("L06N", leaves + 180), stopUpdate("L03N", leaves + 360)])]),
+                 for: "gtfs-l")
+        var goneTime = now
+        let vanished = TripGuide(option: option, alternatives: [], destination: "Union Sq", live: live(map, [train("01:45:30")], updated: now),
+                                 control: FollowRides(), source: Answers(live: gone), clock: { goneTime })
+        vanished.begin()
+        goneTime = now + 20
+        vanished.next()
+        goneTime = leaves - 60
+        await vanished.refresh()
+        XCTAssertEqual(vanished.boardedRun?.departs, leaves, "Within leavesEarly a missing call may mean the rider is aboard")
+    }
+
+    /// The live 01:46:30 the rider waits for is cancelled a minute before it leaves,
+    /// inside `leavesEarly`, where only an explicit cancellation counts, so the wait moves to the 01:57:30. Cancelled
+    /// once it has left, it may be carrying the rider, so the ride stays on it.
+    @MainActor
+    func testALiveWaitCancelledBeforeItLeavesMovesOnButNotAfter() async throws {
+        let map = try lMap(), ride = try lRide(map)
+        let now = F.at(sunday, "01:35")
+        let leaves = F.at(sunday, "01:46:30")
+        let walk = TransitMove(from: F.bedford, to: ride.from.spot, toward: "Bedford Av", miles: 0.05, minutes: 1, walking: true)
+        let option = TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [.move(walk), .ride(ride)], extraFares: 0))
+        for at in [leaves - 60, leaves + 30] {
+            var time = now
+            let cancelling = live(map, [], cancelled: [train("01:45:30")], updated: at)
+            let trip = TripGuide(option: option, alternatives: [], destination: "Union Sq", live: live(map, [train("01:45:30")], updated: now),
+                                 control: FollowRides(), source: Answers(live: cancelling), clock: { time })
+            trip.begin()
+            time = now + 20
+            trip.next()
+            XCTAssertEqual(trip.boardedRun?.source, .live)
+            time = at
+            await trip.refresh()
+            XCTAssertEqual(trip.boardedRun?.departs, at < leaves ? F.at(sunday, "01:57:30") : leaves, "Cancelled at \(at)")
+        }
+    }
+
+    /// A cancellation kept for the resume file holds with no signal, until a current feed newer than
+    /// the one that cancelled the run speaks for the line, or the run is done.
+    func testAKeptCancellationHoldsUntilANewerFeedOrItsRunIsDone() throws {
+        let map = try lMap(), ride = try lRide(map)
+        let now = F.at(sunday, "01:36")
+        let cancelling = live(map, [], cancelled: [train("01:45:30", late: 0)], updated: now - 30)
+        let kept = cancelling.exclusions(for: [ride], after: now, now: now)
+        XCTAssertEqual(kept.count, 1, "Only the cancelled run")
+        XCTAssertEqual(kept.first?.seen, now - 30, "With its feed's time")
+        var offline = LiveTransit(schedule: map)
+        offline.held = kept
+        XCTAssertEqual(offline.runs(for: ride, after: now, now: now, limit: 1).first?.departs, F.at(sunday, "01:57:30"), "Held with no feed")
+        XCTAssertEqual(offline.exclusions(for: [ride], after: now, now: now + 60), kept, "Kept again with no feed")
+        let done = try XCTUnwrap(kept.first?.until)
+        XCTAssertEqual(offline.exclusions(for: [ride], after: now, now: done), [], "Done once the run reaches the stop to get off")
+        var newer = offline
+        newer.set(SubwayFeed(updated: now + 30, trains: [], cancelled: []), for: "gtfs-l")
+        XCTAssertEqual(newer.runs(for: ride, after: now, now: now + 30, limit: 1).first?.departs, F.at(sunday, "01:45:30"),
+                       "A newer feed that runs it speaks for the line")
+        newer.held = newer.exclusions(for: [ride], after: now, now: now + 30)
+        XCTAssertEqual(newer.held, [], "Replaced for good")
+        XCTAssertEqual(newer.runs(for: ride, after: now, now: now + 400, limit: 1).first?.departs, F.at(sunday, "01:45:30"),
+                       "Not back once that feed goes stale")
+    }
+
+    /// Without the timetable, no live train resolves to a run, yet a train whose own trip
+    /// key is the run's still serves the stop. Only a feed that lists it without Bedford Av rules it out.
+    func testOnlyATrainThatSkipsTheStopRulesItsRunOut() throws {
+        let map = try lMap(), ride = try lRide(map)
+        let now = F.at(sunday, "01:35")
+        let key = RunKey(part: .subway, generation: "any", day: ServiceDay(value: sunday), trip: 0, match: Timetable.fnv1a(northKey("01:45:30")))
+        var serving = LiveTransit()
+        serving.set(SubwayFeed(updated: now, trains: [train("01:45:30")]), for: "gtfs-l")
+        XCTAssertFalse(serving.rulesOut(key, for: ride, now: now), "Listed at both stops, though not resolved to a run")
+        let leaves = F.at(sunday, "01:46:30")
+        var skipping = LiveTransit()
+        skipping.set(try feed(now, [entity(trip: "AFA23GEN-L047-Sunday-00_\(northKey("01:45:30"))21R", start: "20261220",
+                                           [stopUpdate("L08N", leaves, skipped: true), stopUpdate("L06N", leaves + 180), stopUpdate("L03N", leaves + 360)])]),
+                     for: "gtfs-l")
+        XCTAssertTrue(skipping.rulesOut(key, for: ride, now: now))
+        XCTAssertFalse(LiveTransit().rulesOut(key, for: ride, now: now), "No feed rules nothing out")
+    }
+
+    /// on the 01:45:30, live 4 min late, then no signal. Past 5 min the guide shows that run's own
+    /// timetable times, labeled scheduled, never the old prediction relabeled. An added train the timetable doesn't
+    /// have shows its last prediction as "about".
+    @MainActor
+    func testExpiredLiveShowsTheRunsOwnTimetableTimeOrAnAgedEstimate() async throws {
+        let map = try lMap(), ride = try lRide(map)
+        let now = F.at(sunday, "01:35")
+        let walk = TransitMove(from: F.bedford, to: ride.from.spot, toward: "Bedford Av", miles: 0.05, minutes: 1, walking: true)
+        let option = TripOption(id: "walk/L", kind: .transit, draft: Itinerary(steps: [.move(walk), .ride(ride)], extraFares: 0))
+        func boarded(_ train: LiveTrain) throws -> (TripGuide, () -> Void) {
+            var time = now
+            let trip = TripGuide(option: option, alternatives: [], destination: "Union Sq", live: live(map, [train], updated: now),
+                                 control: FollowRides(), source: NoLiveTimes(), clock: { time })
+            trip.begin()
+            time = now + 60
+            trip.next()
+            _ = trip.moment(at: time)
+            return (trip, { time = now + 60 + LiveTransit.staleAfter })
+        }
+        let (known, expire) = try boarded(train("01:45:30", late: 240))
+        let late = try XCTUnwrap(known.shownArrival(now: now + 60))
+        XCTAssertEqual(late.source, .live)
+        XCTAssertNotNil(late.run, "Matched to its timetable run")
+        XCTAssertEqual(late.arrives, F.at(sunday, "01:54:30") + 240)
+        expire()
+        let verified = try XCTUnwrap(known.shownArrival(now: known.now))
+        XCTAssertEqual(verified.source, .scheduled)
+        XCTAssertEqual(verified.departs, F.at(sunday, "01:45:30"), "The run's own timetable departure")
+        XCTAssertEqual(verified.arrives, F.at(sunday, "01:54:30"))
+        XCTAssertEqual(TripGuideView.rideTimes(verified, now: known.now).text,
+                       "Leaves \(F.at(sunday, "01:45:30").formatted(date: .omitted, time: .shortened)) · scheduled")
+        XCTAssertEqual(known.rideArrival(now: known.now), F.at(sunday, "01:54:30") + 240, "The trip still allows for the delay seen")
+
+        let (added, expireAdded) = try boarded(train("01:43:00", late: 0, trip: "AFA23GEN-L047-Sunday-00_999999_L..N21R"))
+        XCTAssertNil(try XCTUnwrap(added.boardedRun).run, "No timetable counterpart")
+        expireAdded()
+        let aged = try XCTUnwrap(added.shownArrival(now: added.now))
+        XCTAssertEqual(aged.source, .live, "Never relabeled scheduled")
+        XCTAssertEqual(aged.departs, F.at(sunday, "01:43:00"))
+        XCTAssertNil(TripTiming.shownSource(aged, now: added.now))
+        XCTAssertEqual(TripGuideView.rideTimes(aged, now: added.now).text,
+                       "Leaves about \(F.at(sunday, "01:43:00").formatted(date: .omitted, time: .shortened)) · last seen 6 min ago")
     }
 
     func testSkippedStopIsNotServed() throws {

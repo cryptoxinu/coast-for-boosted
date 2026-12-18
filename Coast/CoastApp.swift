@@ -26,18 +26,18 @@ struct CoastApp: App {
         session.weather = StartWeather.Source()
         let watch = WatchSender()
         var autoStart = WatchAutoStart()
-        /// Set below: a ride the guide asked for, on a trip without a Watch workout, doesn't open one.
+        /// Set below: it marks the trip's ride with the trip's workout choice.
         weak var guided: TripSession?
         session.onWatchPacket = { [weak session, weak watch] packet in
             guard let session, !session.demo else { return }
+            // The trip's workout choice for its ride rides along, to both gates.
+            var packet = packet
+            guided?.stampRide(&packet)
             watch?.publish(packet)
             WidgetBridge.shared.update(session, packet)
             // Connecting can take longer than the watch's own request window.
             if session.rideRequest != nil { autoStart.watchRequestedStart(at: .now) }
-            if autoStart.observe(rideStart: packet.rideStart, enabled: packet.dashboard.startsWithPhoneRide, at: .now),
-               guided?.guidedRideWithoutWorkout != true {
-                WatchWorkoutLauncher.launch()
-            }
+            if autoStart.launches(for: packet, at: .now) { WatchWorkoutLauncher.launch() }
         }
         watch.onCommand = { [weak session] command in
             guard let session else { return .refused("Open Coast on iPhone") }
@@ -63,7 +63,11 @@ struct CoastApp: App {
         trips.promises = plan
         trips.ranking = { [plan] in RerouteRanking(plan: plan) }
         trips.workouts = WatchTripWorkout()
-        trips.tracksTrips = { [weak session] in session?.tracksTripWorkouts ?? false }
+        // Before boarding, Apple Maps' transit time is checked again (S21); only a tap opens it.
+        trips.apple = TripAppleCheck.forLaunch
+        trips.tracksTrips = session.tripWorkoutSetting
+        // The Watch says whether the trip's workout runs or couldn't start.
+        watch.onWorkoutAck = { [weak trips] ack in trips?.watchWorkout(ack) }
         guided = trips
         _plan = State(initialValue: plan)
         _promises = State(initialValue: PromiseKeeper(plan: plan, trips: trips, session: session))

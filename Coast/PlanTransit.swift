@@ -12,7 +12,8 @@ struct TransitStop: Equatable, Sendable {
 struct TransitRide: Equatable, Sendable {
     /// A live feed can swap in another line that gets there sooner.
     var route: String
-    let toward: String
+    /// The run's sign, "" when it isn't known. Each run taken brings its own.
+    var toward: String
     let from: TransitStop
     let to: TransitStop
     let path: [Spot]
@@ -37,6 +38,9 @@ struct TransitRide: Equatable, Sendable {
     /// `scheduledDeparts`, once Plan's re-timing found the run still catchable. Nil when it was missed or there is
     /// none, and then no departure is claimed (delta audit R1).
     var timetableDeparts: Date? = nil
+    /// The guide ruled out the run this ride had and none after it can be caught: it was cancelled, skips the stop or
+    /// left before the rider reached the platform. Unlike a ride planned on averages, it has no time to board by.
+    var unserved = false
     var swapped: Bool { liveStops != nil }
     /// Stops ridden, from the timetable's calls. A line the live feed swapped in keeps its own count. `path` is shape
     /// geometry, never counted, so without calls the number is unknown and nothing shows one (delta audit R1).
@@ -44,6 +48,9 @@ struct TransitRide: Equatable, Sendable {
     /// "3 stops", or nil when the count is unknown.
     var stopCount: String? { stops.map { "\($0) stop\($0 == 1 ? "" : "s")" } }
     var bus: Bool { from.bus }
+    /// "toward Long Island City", or "to Grand St", the stop to get off, when the sign is unknown or the live feed
+    /// swapped in another line.
+    var way: String { swapped || toward.isEmpty ? "to \(to.name)" : "toward \(toward)" }
     var line: String { TransitMap.name(route) }
 
 }

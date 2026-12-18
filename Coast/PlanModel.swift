@@ -44,22 +44,15 @@ protocol RouteSource: Sendable {
     func routes(from: Spot, to: Spot, walking: Bool) async throws -> [PlannedRoute]
     /// Routes already fetched between the same points, which cost Apple nothing. Nil when there are none.
     func saved(from: Spot, to: Spot, walking: Bool) async -> [PlannedRoute]?
-    func transitMinutes(from: Spot, to: Spot) async throws -> Double
+    /// When Apple's transit directions arrive, leaving at `leaving`. Only the time: MapKit gives no transit steps.
+    func transitArrival(from: Spot, to: Spot, leaving: Date) async throws -> Date
 
 }
 
 extension RouteSource {
     func saved(from: Spot, to: Spot, walking: Bool) async -> [PlannedRoute]? { nil }
-}
-
-/// After Apple Maps throttles, Coast's plans ask it for no routes for 10 minutes. Shared by every plan.
-actor MapsPause {
-    static let shared = MapsPause()
-    static let seconds = 600.0
-    private var until = Date.distantPast
-
-    func allows(at now: Date) -> Bool { now >= until }
-    func throttled(at now: Date) { until = max(until, now.addingTimeInterval(Self.seconds)) }
+    /// Sources that never give Apple's transit time, as in most tests and offline.
+    func transitArrival(from: Spot, to: Spot, leaving: Date) async throws -> Date { throw PlanFailure.noRoute }
 }
 
 /// Remembers routes between the same two points, so a new plan doesn't repeat requests. Apple limits them.
@@ -120,11 +113,13 @@ struct AppleRoutes: RouteSource {
         }
     }
 
-    func transitMinutes(from: Spot, to: Spot) async throws -> Double {
+    /// Asked for the plan's leave time, not now, so Apple and Coast are timed from the same moment. With a departure
+    /// date, MapKit's arrival is that date plus the travel time (`ETAResponse.expectedArrivalDate`).
+    func transitArrival(from: Spot, to: Spot, leaving: Date) async throws -> Date {
         try await Self.limited {
-            let eta = try await MKDirections(request: Self.request(from, to, .transit)).calculateETA()
-            // Includes the wait for the first departure.
-            return max(eta.expectedTravelTime, eta.expectedArrivalDate.timeIntervalSinceNow) / 60
+            let request = Self.request(from, to, .transit)
+            request.departureDate = leaving
+            return try await MKDirections(request: request).calculateETA().expectedArrivalDate
         }
     }
 
@@ -295,10 +290,27 @@ struct TripPlan: Sendable {
     private(set) var verdicts: [String: TripScore.Verdict] = [:]
     let credit: WeatherCredit?
     let created: Date
+    /// Tells this plan's comparison from another's without keeping when it was made.
+    let id = UUID()
     let subwayExpired: Bool
     let busExpired: Bool
     /// Apple Maps was throttling or paused, so some routes are straight-line guesses or missing.
     let mapsBusy: Bool
+    /// Notes about the timetable's age, shown under the options.
+    let dataNotes: [String]
+    /// The lines the plan's one extra search left out, because they weren't running or were suspended. Empty when
+    /// it ran none.
+    let banned: Set<String>
+    /// Apple's transit time, set by `PlanModel` once MapKit answers. The plan never waits for it.
+    var apple = AppleTime.checking
+    /// The leave time Apple's known time was asked from. Its arrival is anchored here, never to a later clock.
+    var appleAsked: Date?
+    /// The start and end Apple's time was asked for.
+    var applePlaces: [Spot]?
+    /// Coast's way and runs when Apple answered. The verdict holds only while they stay.
+    var appleAgainst: TransitPair.Against?
+    /// Coast's best transit way beside Apple's. Nil without both.
+    private(set) var pair: TransitPair?
 
     private(set) var options: [TripOption] = []
     private(set) var best: String?
@@ -313,7 +325,8 @@ struct TripPlan: Sendable {
     private(set) var live = LiveTransit()
 
     init(detailed: [TripOption], compared: [TripOption], window: TripWindow,
-         credit: WeatherCredit?, created: Date, subwayExpired: Bool, busExpired: Bool, mapsBusy: Bool = false) {
+         credit: WeatherCredit?, created: Date, subwayExpired: Bool, busExpired: Bool, mapsBusy: Bool = false,
+         dataNotes: [String] = [], banned: Set<String> = []) {
         self.detailed = detailed
         self.compared = compared
         self.window = window
@@ -323,6 +336,8 @@ struct TripPlan: Sendable {
         self.subwayExpired = subwayExpired
         self.busExpired = busExpired
         self.mapsBusy = mapsBusy
+        self.dataNotes = dataNotes
+        self.banned = banned
         updated = created
     }
 
@@ -344,9 +359,17 @@ struct TripPlan: Sendable {
         return recommended.skateMinutes < most || drier ? "\(lead) \(TripScore.mode(recommended)) recommended." : "\(lead) Skate with care."
     }
 
+    private func appleOption(_ id: String) -> TripOption {
+        var option = TripOption(id: id, kind: .apple, fixedMinutes: apple.minutes ?? 0)
+        option.fixedAt = apple.minutes == nil ? nil : appleAsked
+        return option
+    }
+
     /// New battery, mode or train times, with no new routes.
     mutating func update(_ rider: PlanRider, mode: Int?, live: LiveTransit, at now: Date) {
-        var timed = detailed.map { $0.timed(rider, mode: mode, live: live, at: now) }
+        var timed = detailed.map { option in
+            option.kind == .apple ? appleOption(option.id) : option.timed(rider, mode: mode, live: live, at: now)
+        }
         // Two skate routes: say which is calmer and which is quicker, in the minutes as timed now.
         if let a = timed.firstIndex(where: { $0.id == "skate" }), let b = timed.firstIndex(where: { $0.id == TripOption.alternateSkate }) {
             func streets(_ option: TripOption) -> Double { TripScore.streetWeight(option.quality, option.roads) }
@@ -358,11 +381,9 @@ struct TripPlan: Sendable {
         context = window.context(at: now, minutes: timed.filter(\.running).map(\.minutes).max() ?? 0)
         contexts = Dictionary(timed.map { ($0.id, window.context(for: $0, at: now)) }, uniquingKeysWith: { first, _ in first })
         verdicts = Dictionary(timed.map { ($0.id, TripScore.judge($0, context(for: $0))) }, uniquingKeysWith: { first, _ in first })
+        // Apple's transit card has no steps, so Coast can't guide it: it is never ranked or recommended.
         var ranked = TripScore.ranked(timed, context(for:))
-        // Apple's transit card has no steps, so Coast can't guide it and never recommends it. It is always offered,
-        // beside Coast's best transit way.
-        let apple = ranked.first { $0.kind == .apple }
-        ranked.removeAll { $0.kind == .apple }
+        let apple = timed.first { $0.kind == .apple }
         // A short walk beats carrying the board for a few minutes saved.
         if let walk = ranked.first(where: { TripScore.isShortWalk($0, among: timed) }), ranked.first?.kind == .skate {
             ranked.removeAll { $0.id == walk.id }
@@ -373,7 +394,20 @@ struct TripPlan: Sendable {
         // Keep the skate even when it's ruled out, so the rider can see why.
         let skate = timed.filter { option in option.kind == .skate && !ranked.contains { $0.id == option.id } }
         var shown = Self.distinct(ranked, keeping: Set([winner?.id, fastest].compactMap { $0 }))
-        if let apple { shown.insert(apple, at: shown.firstIndex { $0.kind == .transit }.map { $0 + 1 } ?? shown.endIndex) }
+        // Apple's way sits beside Coast's quickest transit, on top when it is faster. With no Coast
+        // transit at all, it leads the list.
+        pair = nil
+        if let apple {
+            if let coast = TransitPair.coastSide(shown) {
+                let lead = TransitPair.comparable(coast: shown[coast], apple: self.apple.minutes, asked: appleAsked, against: appleAgainst, now: now)
+                    .map { TransitPair.lead(coast: $0.coast, apple: $0.apple) }
+                let pair = TransitPair(coast: shown[coast].id, lead: lead)
+                shown.insert(apple, at: pair.appleFirst ? coast : coast + 1)
+                self.pair = pair
+            } else {
+                shown.insert(apple, at: 0)
+            }
+        }
         options = shown + skate
         best = winner?.id
         let stuck = skate.isEmpty ? "Transit directions are in Apple Maps."
@@ -388,6 +422,8 @@ struct TripPlan: Sendable {
             if !TripScore.isShortWalk(winner, among: timed), let quick = options.first(where: { $0.id == fastest }), let verdict = verdicts[quick.id],
                let text = TripScore.headline(winner, won, fastest: quick, verdict, now: now) { headline = text }
         }
+        // Apple's row is compared with Coast's best transit, never with the Recommended way. Alone, it says why.
+        if let apple { notes[apple.id] = pair == nil ? TransitPair.noCoastTransit : nil }
         updated = now
         self.live = live
     }
@@ -425,6 +461,26 @@ struct TripPlan: Sendable {
     }
 }
 
+extension TransitMove {
+    /// The street part of a leg into or out of a station goes to the entrance the timetable names, not the platform.
+    var atEntrance: TransitMove {
+        guard let entrance, !inStation else { return self }
+        let entering = entrance.spot.miles(to: to) <= entrance.spot.miles(to: from)
+        var move = TransitMove(from: entering ? from : entrance.spot, to: entering ? entrance.spot : to, toward: toward, miles: miles,
+                               minutes: minutes, station: station, inStation: inStation, walking: walking, quality: quality, safety: safety,
+                               timing: timing, route: route)
+        move.entrance = entrance
+        move.unverified = unverified
+        return move
+    }
+}
+
+extension TransitRide {
+    /// Drawn straight from stop to stop, because the timetable has no shape for this run: buses, and subway runs
+    /// whose shape is blank.
+    var approximatePath: Bool { !calls.isEmpty && path == calls.map(\.spot) }
+}
+
 /// Gathers routes, weather and schedules for one trip.
 struct TripPlanner: Sendable {
     var routes: any RouteSource = AppleRoutes()
@@ -445,6 +501,10 @@ struct TripPlanner: Sendable {
     /// How long a plan waits for live train times before going on with the schedule.
     var liveDeadline = Duration.seconds(4)
     var maps: MapsPause = .shared
+    /// Apple transit times asked per pair of places, shared with a trip's pre-boarding check.
+    var appleLimit: AppleTransitLimit = .shared
+    /// Apple's transit arrival for the pair beside Coast's transit. Never part of a plan, so a plan never waits for it.
+    var appleCheck: AppleTransitCheck { AppleTransitCheck(routes: routes, maps: maps, limit: appleLimit) }
     /// Street routes for transit legs in one plan, leading options first. Apple throttles apps that ask too often;
     /// a leg past the budget keeps its straight-line guess.
     static let legRoutes = 8
@@ -455,17 +515,30 @@ struct TripPlanner: Sendable {
     func plan(from start: Spot, to end: Spot, rider: PlanRider, mode: Int? = nil, data: PlanData, at now: Date) async throws -> TripPlan {
         let straight = start.miles(to: end), apple = AppleAsk(maps: maps, now: now)
         async let weatherResult = try? forecast.hours(at: start, around: now)
-        async let transitResult = result { try await apple.ask { try await routes.transitMinutes(from: start, to: end) } }
         async let skateResult: Result<[PlannedRoute], PlanFailure> = straight > Self.farthestSkate
             ? .failure(.noRoute) : result { try await route(start, end, walking: false, apple) }
         let speed = rider.pace.mph(mode: mode ?? rider.mode ?? 2)
-        async let found = straight > 0.4 ? Self.search(data.transit, from: start, to: end, at: now, mph: speed) : []
+        // Transit is worth a search past 0.4 straight miles. Apple's row is offered on every plan.
+        let transitTrip = straight > Self.nearestTransit
+        async let found = transitTrip ? Self.search(data.transit, from: start, to: end, at: now, mph: speed) : TransitOptions.Found()
 
-        let drafts = await found
+        let search = await found
+        var drafts = search.options
+        // Scheduled runs re-time each ride where no live feed does, from before the first timing.
+        let scheduled = LiveTransit(schedule: data.transit)
         // Live times only refine the schedule, so a slow relay mustn't hold street routing. The live refresh catches up.
+        let rides = drafts.flatMap(\.draft.rides)
         let times = (try? await Deadline.race(liveDeadline, else: PlanFailure.timeout) { [live] in
-            await live.update(LiveTransit(), for: drafts.flatMap(\.draft.rides), at: now)
-        }) ?? LiveTransit()
+            await live.update(scheduled, for: rides, at: now)
+        }) ?? scheduled
+        // One more search without the lines that aren't running or are suspended where the rider would use them.
+        var banned: Set<String> = []
+        if let map = data.transit, let lines = TransitOptions.extraBan(drafts.map { $0.timed(rider, mode: mode, live: times, at: now) },
+                                                                      after: search.bans) {
+            banned = lines
+            let extra = await Self.banning(lines, map, from: start, to: end, at: now, mph: speed)
+            drafts += extra.filter { option in !drafts.contains { $0.id == option.id } }
+        }
         let (hours, credit) = await weatherResult ?? ([], nil)
         // A first guess for choosing routes. `TripPlan.update` judges again over the timed options.
         let window = TripWindow(hours: hours, start: start, end: end, estimate: max(10, straight * Self.streetDetour / speed * 60) * 60)
@@ -506,27 +579,31 @@ struct TripPlanner: Sendable {
             if straight <= Self.farthestWalk { detailed.append(await walking(routed[pick], from: start, to: end, apple)) }
         }
         detailed += streets
-        // Apple's transit card is always offered, apart from Coast's own ways: with its time when MapKit gives one,
-        // without when it doesn't, even when Coast has no way at all (delta audit R1). Offline, Maps can't route
-        // either, so the plan says so instead.
-        let appleMinutes = (try? await transitResult.get()).flatMap { $0 > 0 ? $0 : nil }
         try Task.checkCancellation()
-        if detailed.isEmpty, case .failure(.offline) = skate { throw PlanFailure.offline }
-        var maps = TripOption(id: "apple", kind: .apple, fixedMinutes: appleMinutes ?? 0)
-        maps.fixedAt = appleMinutes.map { _ in now }
-        detailed.append(maps)
+        // Apple's transit card is always offered, apart from Coast's own ways, even when Coast has no way at all. Its time comes later, from `PlanModel`, and a failed one leaves the card without minutes. Offline on a trip too short for transit, there is nothing to show, so the plan says so instead.
+        if detailed.isEmpty, !transitTrip, case .failure(.offline) = skate { throw PlanFailure.offline }
+        detailed.append(TripOption(id: "apple", kind: .apple))
         var plan = TripPlan(detailed: detailed, compared: drafts.filter { draft in !chosen.contains { $0.id == draft.id } }, window: window,
                             credit: credit, created: now, subwayExpired: data.subwayExpired, busExpired: data.busExpired,
-                            mapsBusy: await apple.busy)
+                            mapsBusy: await apple.busy, dataNotes: data.transit?.notes ?? [], banned: banned)
         plan.update(rider, mode: mode, live: times, at: now)
         return plan
     }
 
-    @concurrent private static func search(_ map: TransitMap?, from start: Spot, to end: Spot, at now: Date, mph: Double) async -> [TripOption] {
-        map.map { TransitOptions.find($0, from: start, to: end, at: now, skateMPH: mph) } ?? []
+    /// Straight miles. Closer than this, Coast searches no transit of its own. Apple's card is still offered.
+    static let nearestTransit = 0.4
+
+    @concurrent private static func search(_ map: TransitMap?, from start: Spot, to end: Spot, at now: Date, mph: Double) async -> TransitOptions.Found {
+        map.map { TransitOptions.search($0, from: start, to: end, at: now, skateMPH: mph) } ?? TransitOptions.Found()
     }
 
-    /// One plan's Apple Maps requests: refused during the pause after Apple throttles, which they start when it does.
+    @concurrent private static func banning(_ lines: Set<String>, _ map: TransitMap, from start: Spot, to end: Spot, at now: Date,
+                                            mph: Double) async -> [TripOption] {
+        TransitOptions.banning(lines, map, from: start, to: end, at: now, skateMPH: mph)
+    }
+
+    /// One plan's Apple Maps requests: refused during the app's Maps pause, which they start when Apple throttles
+    /// (`MapsPause`, shared with a trip's reroutes).
     private actor AppleAsk {
         let maps: MapsPause
         let now: Date
@@ -534,11 +611,15 @@ struct TripPlanner: Sendable {
         init(maps: MapsPause, now: Date) { (self.maps, self.now) = (maps, now) }
 
         func ask<T: Sendable>(_ work: @Sendable () async throws -> T) async throws -> T {
-            guard await maps.allows(at: now) else { busy = true; throw PlanFailure.busy }
-            do { return try await work() } catch {
+            guard maps.allows(at: now) else { busy = true; throw PlanFailure.busy }
+            do {
+                let answer = try await work()
+                maps.answered(asked: now)
+                return answer
+            } catch {
                 if PlanFailure(error) == .busy {
                     busy = true
-                    await maps.throttled(at: now)
+                    maps.throttled(at: now)
                 }
                 throw error
             }
@@ -629,7 +710,7 @@ struct TripPlanner: Sendable {
         if let foot {
             option.paths = [TripPath(spots: foot.path, style: .walk)]
         } else {
-            option.paths = [TripPath(spots: [start, end], style: .walk)]
+            option.paths = [TripPath(spots: [start, end], style: .walk, approximate: true)]
             option.routeNote = Self.walkEstimate
         }
         return option
@@ -642,9 +723,10 @@ struct TripPlanner: Sendable {
         var total = TripConditions(celsius: weather?.celsius), wind = 0.0
         for index in draft.steps.indices {
             switch draft.steps[index] {
-            case .ride(let ride): paths.append(TripPath(spots: ride.path, style: .ride(ride.line)))
-            case .move(var move):
-                guard !move.inStation else { continue }
+            case .ride(let ride): paths.append(TripPath(spots: ride.path, style: .ride(ride.line), approximate: ride.approximatePath))
+            case .move(let leg):
+                guard !leg.inStation else { continue }
+                var move = leg.atEntrance
                 var path = [move.from, move.to], routed = false
                 var streets: StreetProfile?
                 let far = move.from.miles(to: move.to) > TripLeg.streetRouteMiles, asking = far && quota > 0
@@ -735,9 +817,19 @@ final class PlanModel {
     private(set) var resolving = false
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var lookup: Task<Void, Never>?
+    /// Apple transit requests still out. Each answer is kept only for the places it was asked for.
+    @ObservationIgnored private var appleAsking = 0
+    /// Apple has beaten Coast by 3 minutes or more at least 3 times between these places, in history not deleted since.
+    var appleUsuallyFaster: Bool { usuallyFaster == comparisons.mark }
+    /// The comparisons' `mark` when they last said Apple is usually faster here, or nil.
+    private var usuallyFaster: Int?
     @ObservationIgnored private let planner: TripPlanner
     @ObservationIgnored private let defaults: UserDefaults
-    init(planner: TripPlanner = TripPlanner(), defaults: UserDefaults = .standard) {
+    @ObservationIgnored private let comparisons: TransitComparisons
+
+    init(planner: TripPlanner = TripPlanner(), defaults: UserDefaults = .standard,
+         comparisons: TransitComparisons = .shared) {
+        self.comparisons = comparisons
         self.planner = planner
         self.defaults = defaults
         checks = TripCheckStore.all(in: defaults)
@@ -750,6 +842,9 @@ final class PlanModel {
     var liveSource: any LiveSource { planner.live }
     /// The planner's clock, for trip guidance and departure times.
     var clock: @Sendable () -> Date { planner.now }
+    /// Apple's transit arrival, under the Plan's own limits: at most once per 2 minutes for the same places, and nothing
+    /// while Apple throttles. For a guided trip's pre-boarding comparison.
+    var appleCheck: AppleTransitCheck { planner.appleCheck }
 
     /// Loads the timetable, and a newer one when it is due or was activated elsewhere (`ScheduleStatus.updates`).
     /// A plan already showing is made again on the new timetable.
@@ -876,10 +971,18 @@ final class PlanModel {
                 var result = try await planner.plan(from: origin.spot, to: destination.spot, rider: rider, mode: preview, data: data,
                                                     at: planner.now())
                 guard !Task.isCancelled, isCurrent(origin, destination) else { return }
+                // Apple's last time stays until a new one arrives, for the same places and only within its life, so an
+                // old or moved answer is never shown or compared.
+                if let plan, plan.apple.minutes != nil, plan.applePlaces == [origin.spot, destination.spot], let asked = plan.appleAsked,
+                   planner.now().timeIntervalSince(asked) < Self.planLife {
+                    (result.apple, result.appleAsked, result.applePlaces, result.appleAgainst) = (plan.apple, asked, plan.applePlaces, plan.appleAgainst)
+                }
                 // The battery or preview may have changed while routes loaded.
                 result.update(self.rider, mode: preview, live: result.live, at: planner.now())
                 show(result)
                 phase = .ready
+                usuallyFaster = comparisons.appleUsuallyFaster(from: origin.spot, to: destination.spot) ? comparisons.mark : nil
+                checkApple()
             } catch {
                 guard !Task.isCancelled, isCurrent(origin, destination) else { return }
                 plan = nil
@@ -933,6 +1036,67 @@ final class PlanModel {
         guard var next = plan else { return }
         next.update(rider, mode: preview, live: next.live, at: planner.now())
         show(next)
+        checkApple()
+    }
+
+    /// The app came to the front or Plan appeared again: live times now, whatever the refresh timer says (S23), and
+    /// Apple's time when its 2 minutes are up.
+    func reappeared() async {
+        // A plan with rides asks Apple after its times refresh. One without asks now.
+        if plan?.rides.isEmpty == false { await refreshTimes() } else { checkApple() }
+    }
+
+    /// Asks Apple for its transit time from the plan's leave time, for the pair beside Coast's transit. Called after
+    /// each plan and re-time, at Start and on returning to the app. Never awaited: the plan shows first, and an answer
+    /// for other places is dropped. Skipped within 2 minutes of the last ask for the same places, and while Apple
+    /// throttles.
+    func checkApple() {
+        guard let plan, plan.options.contains(where: { $0.kind == .apple }), let origin, let destination else { return }
+        let leaving = plan.updated, check = planner.appleCheck, now = planner.now(), mark = comparisons.mark
+        appleAsking += 1
+        Task {
+            let answer = await check.arrival(from: origin.spot, to: destination.spot, leaving: leaving, now: now)
+            appleAsking -= 1
+            guard isCurrent(origin, destination), var next = self.plan else {
+                // Dropped for places no longer shown. With nothing else out, the row shown stops checking.
+                if appleAsking == 0, var shown = self.plan, shown.apple == .checking {
+                    shown.apple = .failed
+                    shown.update(rider, mode: preview, live: shown.live, at: shown.updated)
+                    show(shown)
+                }
+                return
+            }
+            switch answer {
+            case .arrives(let arrival):
+                next.apple = .known(minutes: max(0, arrival.timeIntervalSince(leaving) / 60))
+                next.appleAsked = leaving
+                next.applePlaces = [origin.spot, destination.spot]
+                // The Coast way and runs on screen now are what this answer is compared with.
+                next.appleAgainst = next.pair.flatMap { pair in next.options.first { $0.id == pair.coast } }.map(TransitPair.Against.init)
+            // A failure keeps a time already shown for these places. With none, the row is Maps without minutes.
+            case .failed where next.apple == .checking: next.apple = .failed
+            // Nothing will answer: the 2 minutes aren't up from another plan's ask, or Apple is throttling.
+            case .skipped where next.apple == .checking && appleAsking == 0: next.apple = .failed
+            case .failed, .skipped: return
+            }
+            next.update(rider, mode: preview, live: next.live, at: next.updated)
+            show(next)
+            if case .arrives = answer { compare(next, from: origin, to: destination, leaving: leaving, since: mark) }
+        }
+    }
+
+    /// Keeps this plan's comparison on this iPhone. One per plan, the latest. Nothing when the history was deleted
+    /// after Apple was asked (`mark`). Both sides are kept as the badge compared them, from Apple's leave time, so a
+    /// stored win is the verdict shown.
+    private func compare(_ plan: TripPlan, from origin: PlanPlace, to destination: PlanPlace, leaving: Date, since mark: Int) {
+        guard let pair = plan.pair, pair.lead != nil, let coast = plan.options.first(where: { $0.id == pair.coast }),
+              let basis = TransitPair.comparable(coast: coast, apple: plan.apple.minutes, asked: plan.appleAsked,
+                                                 against: plan.appleAgainst, now: plan.updated) else { return }
+        let comparison = TransitComparison(from: TransitComparison.cell(origin.spot), to: TransitComparison.cell(destination.spot),
+                                           hour: TransitComparison.hour(leaving), coast: basis.coast, apple: basis.apple,
+                                           live: coast.isLive, plan: plan.id)
+        guard comparisons.record(comparison, since: mark) else { return }
+        usuallyFaster = comparisons.appleUsuallyFaster(from: origin.spot, to: destination.spot) ? mark : nil
     }
 
     /// How long a plan stands before it is planned again, Apple's time with it.
@@ -953,6 +1117,7 @@ final class PlanModel {
         refreshFailures = live.isNewer(than: current.live) ? 0 : refreshFailures + 1
         next.update(rider, mode: preview, live: live, at: planner.now())
         show(next)
+        checkApple()
     }
 
     /// Plans again, from the rider's new position when the trip starts there. Keeps the old plan on screen meanwhile.
@@ -1179,10 +1344,11 @@ extension PlanModel: TripPromising {
         guideClosed(arrived: arrived)
     }
 
-    /// Coast took a new route mid-trip (S22). The check stays, noted, rather than being dropped.
-    func rerouted(trip: UUID) {
+    /// Coast took a new route mid-trip (S22). The check stays, noted, and a skate leg is compared with its new way.
+    func rerouted(trip: UUID, skating: (leg: Int, way: LegReroute)?) {
         guard var promise, promise.trip == trip else { return }
         promise.rerouted = true
+        if let skating { promise.reroute(leg: skating.leg, skating.way) }
         keep(promise)
     }
 

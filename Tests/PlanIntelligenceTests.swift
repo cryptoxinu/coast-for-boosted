@@ -27,9 +27,9 @@ private final class CountedRoutes: RouteSource, @unchecked Sendable {
         let frozen = walking ? FrozenRoute(path: [from, to], steps: [], mode: .walking, meters: miles * 1609.344, notices: []) : nil
         return [PlannedRoute(path: [from, to], miles: miles, notices: [], frozen: frozen)]
     }
-    func transitMinutes(from: Spot, to: Spot) async throws -> Double {
+    func transitArrival(from: Spot, to: Spot, leaving: Date) async throws -> Date {
         guard let transit else { throw URLError(.notConnectedToInternet) }
-        return transit
+        return leaving.addingTimeInterval(transit * 60)
     }
 }
 
@@ -516,6 +516,8 @@ final class PlanIntelligenceTests: XCTestCase {
         XCTAssertEqual(plan.headline, "Rain now. \(TripScore.mode(best)) recommended.")
         XCTAssertEqual(plan.banner(for: try XCTUnwrap(plan.options.first { $0.id == "skate" })), "Rain now. \(TripScore.mode(best)) recommended.")
         for option in plan.options where option.id != plan.best {
+            // Apple's row says how it compares in the pair beside Coast's transit (S21), not in a note.
+            if option.kind == .apple { XCTAssertNotNil(plan.pair, option.id); continue }
             XCTAssertFalse(plan.notes[option.id, default: option.routeNote ?? ""].isEmpty, option.id)
         }
         assertEachCardSaysItOnce(plan)
@@ -615,7 +617,14 @@ final class PlanIntelligenceTests: XCTestCase {
         XCTAssertFalse(apple.timeKnown)
         XCTAssertNotEqual(unknown.best, "apple")
         XCTAssertNil(unknown.notes["apple"], "No minutes, so no “N min faster”")
-        let known = try await plan(from: bedford, to: bryantPark)
+        // MapKit's time now comes after the plan, from `PlanModel` (S21): the plan itself never waits for it.
+        let now = try date(16, 12)
+        let check = AppleTransitCheck(routes: CountedRoutes(), maps: MapsPause(), limit: AppleTransitLimit())
+        let answer = await check.arrival(from: bedford, to: bryantPark, leaving: now, now: now)
+        XCTAssertEqual(answer, .arrives(now + 30 * 60))
+        var known = unknown
+        known.apple = .known(minutes: 30)
+        known.update(rider(95), mode: nil, live: known.live, at: known.updated)
         XCTAssertEqual(known.options.first { $0.kind == .apple }?.minutes, 30)
     }
 
@@ -631,18 +640,23 @@ final class PlanIntelligenceTests: XCTestCase {
             XCTAssertNil(PlanMaps.arrival(apple, from: plan.updated), "No time, no arrival")
             XCTAssertNotEqual(plan.best, "apple")
             XCTAssertNotEqual(plan.fastest, "apple")
-            XCTAssertNil(plan.notes["apple"])
+            // S21: the only note on Apple's row says Coast has no transit way here. It is never a ranking.
+            XCTAssertTrue(plan.notes["apple"] == nil || plan.notes["apple"] == TransitPair.noCoastTransit)
         }
         let nothing = try await plan(from: bedford, to: bryantPark, routes: CountedRoutes(cycling: [], transit: nil), data: bare)
         XCTAssertEqual(nothing.options.map(\.kind), [.apple], "Coast has no way, so Apple Maps is the way")
         XCTAssertNil(nothing.best)
     }
 
-    /// Apple's arrival is the time MapKit was asked plus its minutes. Re-timing the plan later doesn't slide it, and
-    /// once the plan is due to ask again it claims none (delta audit R1).
+    /// Apple's arrival is the leave time MapKit was asked from plus its minutes. Re-timing the plan later doesn't slide
+    /// it, and once the plan is due to ask again it claims none. S21 asks after the plan, from
+    /// `PlanModel`, which records the leave time with the answer.
     func testApplesArrivalStaysWithItsQuery() async throws {
         let asked = try date(16, 12)
         var plan = try await plan(from: bedford, to: bryantPark, at: asked)
+        plan.apple = .known(minutes: 30)
+        plan.appleAsked = asked
+        plan.update(rider(95), mode: nil, live: LiveTransit(), at: asked)
         let expected = "Arrive \(asked.addingTimeInterval(30 * 60).formatted(date: .omitted, time: .shortened))"
         func apple() throws -> TripOption { try XCTUnwrap(plan.options.first { $0.kind == .apple }) }
         XCTAssertEqual(PlanMaps.arrival(try apple(), from: plan.updated), expected)
@@ -848,8 +862,9 @@ final class PlanIntelligenceTests: XCTestCase {
         XCTAssertFalse(plan.mapsBusy)
     }
 
-    /// After Apple throttles, the next plans for ten minutes ask it nothing, still show what Coast can, and say why.
-    func testAfterAppleThrottlesPlansAskNothingForTenMinutes() async throws {
+    /// After Apple throttles, the next plans ask it nothing while the app's Maps pause lasts, still show what Coast can,
+    /// and say why. The pause is a minute, doubling while Apple keeps throttling.
+    func testAfterAppleThrottlesPlansAskNothingWhileThePauseLasts() async throws {
         final class Busy: RouteSource, @unchecked Sendable {
             private let lock = NSLock()
             private var count = 0
@@ -858,7 +873,7 @@ final class PlanIntelligenceTests: XCTestCase {
                 lock.withLock { count += 1 }
                 throw MKError(.loadingThrottled)
             }
-            func transitMinutes(from: Spot, to: Spot) async throws -> Double {
+            func transitArrival(from: Spot, to: Spot, leaving: Date) async throws -> Date {
                 lock.withLock { count += 1 }
                 throw MKError(.loadingThrottled)
             }
@@ -873,17 +888,27 @@ final class PlanIntelligenceTests: XCTestCase {
         XCTAssertTrue(first.options.contains { $0.kind == .transit }, "Transit from Coast's own schedules still shows")
         XCTAssertFalse(first.options.contains { $0.kind == .skate })
 
-        let soon = try await planner.plan(from: bedford, to: bryantPark, rider: rider(95), data: data, at: now + 5 * 60)
-        XCTAssertEqual(busy.asked, asked, "Nothing asked for 10 minutes")
+        let soon = try await planner.plan(from: bedford, to: bryantPark, rider: rider(95), data: data, at: now + 30)
+        XCTAssertEqual(busy.asked, asked, "Nothing asked for a minute")
         XCTAssertTrue(soon.mapsBusy)
-        // Only MapKit's answers are throttled: Apple Maps still opens, so its card is the way (delta audit R1).
+        // With no timetable and no skate route, Apple's row still shows, without minutes, and says Maps is busy
+        // (S21: a transit-length trip keeps Apple's row instead of an error).
         let bare = PlanData(streets: nil, terrain: nil, transit: nil, subwayExpired: false, busExpired: false)
-        let throttled = try await planner.plan(from: bedford, to: bryantPark, rider: rider(95), data: bare, at: now + 6 * 60)
-        XCTAssertEqual(throttled.options.map(\.kind), [.apple], "Nothing asked of Apple, and its card still opens Maps")
-        XCTAssertTrue(throttled.mapsBusy)
+        let apple = try await planner.plan(from: bedford, to: bryantPark, rider: rider(95), data: bare, at: now + 59)
+        XCTAssertEqual(apple.options.map(\.kind), [.apple], "Nothing asked of Apple, and its card still opens Maps")
+        XCTAssertFalse(apple.options[0].timeKnown)
+        XCTAssertTrue(apple.mapsBusy)
+        let skipped = await planner.appleCheck.arrival(from: bedford, to: bryantPark, leaving: now + 59, now: now + 59)
+        XCTAssertEqual(skipped, .skipped, "Apple's time isn't asked during the pause either")
         XCTAssertEqual(busy.asked, asked)
-        _ = try await planner.plan(from: bedford, to: bryantPark, rider: rider(95), data: data, at: now + 11 * 60)
-        XCTAssertGreaterThan(busy.asked, asked, "Asks again after the pause")
+        _ = try await planner.plan(from: bedford, to: bryantPark, rider: rider(95), data: data, at: now + 60)
+        let again = busy.asked
+        XCTAssertGreaterThan(again, asked, "Asks again after the pause")
+        // Throttled again: two minutes this time.
+        _ = try await planner.plan(from: bedford, to: bryantPark, rider: rider(95), data: data, at: now + 60 + 119)
+        XCTAssertEqual(busy.asked, again, "Still throttled, so the pause doubles")
+        _ = try await planner.plan(from: bedford, to: bryantPark, rider: rider(95), data: data, at: now + 60 + 120)
+        XCTAssertGreaterThan(busy.asked, again)
     }
 
     // MARK: Release 20 L4: the schedule check offline

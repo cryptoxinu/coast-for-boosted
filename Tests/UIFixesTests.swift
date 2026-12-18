@@ -413,20 +413,23 @@ final class Release20ScreenTests: XCTestCase {
                        "Your last 10 planned trips usually arrived within 1% battery of the estimate.")
     }
 
-    func testTheTransitPartOpensBetweenItsStations() throws {
+    /// A Coast transit card's Maps button opens the same
+    /// door-to-door transit handoff as Apple's card, with no chooser. It replaces F2's station-to-station part, which
+    /// left the rider to find their own way to the first station in Maps.
+    func testTheTransitButtonOpensDoorToDoor() throws {
         let bedford = TransitStop(index: 0, id: "L08", name: "Bedford Av", spot: typed.spot, accessible: true, bus: false)
         let union = TransitStop(index: 1, id: "L03", name: "14 St-Union Sq", spot: park.spot, accessible: true, bus: false)
         let ride = TransitRide(route: "L", toward: "8 Av", from: bedford, to: union, path: [typed.spot, park.spot],
                                scheduledWait: 3, scheduled: 9, wait: 3, minutes: 9)
         let option = TripOption(id: "L", kind: .transit, draft: Itinerary(steps: [.ride(ride)], extraFares: 0))
-        let request = try XCTUnwrap(PlanMaps.transitPart(option))
-        XCTAssertEqual(request, PlanMapsRequest(from: PlanPlace(name: "Bedford Av", spot: typed.spot),
-                                                to: PlanPlace(name: "14 St-Union Sq", spot: park.spot), mode: .transit))
         let maps = FakePlanMaps(), handoff = PlanHandoff(opener: maps)
+        handoff.openTransit(option, from: here, to: park)
+        handoff.openTransit(option, from: typed, to: park)
+        XCTAssertEqual(maps.opened, [PlanMapsRequest(from: nil, to: park, mode: .transit), PlanMapsRequest(from: typed, to: park, mode: .transit)])
         maps.succeeds = false
-        handoff.openTransit(option)
-        XCTAssertEqual(maps.opened, [request])
-        XCTAssertEqual(handoff.problem, "L")
+        handoff.openTransit(option, from: here, to: park)
+        XCTAssertEqual(handoff.problem, "L", "Said on the card that asked")
+        XCTAssertEqual(PlanView.transitHint, PlanMaps.footnote(TripOption(id: "apple", kind: .apple)))
     }
 }
 

@@ -10,14 +10,15 @@ struct NavigationPage: View {
     let alwaysOn: Bool
 
     var body: some View {
-        TimelineView(.explicit([nav.validUntil])) { context in
+        // Redrawn when the turn's distance ages, when the train's times expire and as they age.
+        TimelineView(.explicit(nav.redraws)) { context in
             let fresh = nav.isFresh(at: context.date)
             let shown = nav.shown(at: context.date)
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     Label(nav.title, systemImage: legSymbol).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
                         .lineLimit(2)
-                    if let transit = nav.transit { ride(transit, stopsLeft: shown.stopsLeft) } else { turn(shown) }
+                    if let transit = nav.shownTransit(at: context.date) { ride(transit, stopsLeft: shown.stopsLeft) } else { turn(shown) }
                     if let status = shown.status {
                         Text(status).font(.footnote).foregroundStyle(.yellow).fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("navStatus")
@@ -58,20 +59,25 @@ struct NavigationPage: View {
         .accessibilityLabel([shown.distance, shown.text].compactMap { $0 }.joined(separator: ", "))
     }
 
+    /// The action first ("Board", "Ride", "Exit"), then the line and where it goes, then the time with its source word,
+    /// then stops left (S21). A phone from before S21 sends no action, so the line leads as before.
     private func ride(_ transit: WatchNav.Transit, stopsLeft: Int?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let card = transit.card(stopsLeft: stopsLeft)
+        return VStack(alignment: .leading, spacing: 4) {
+            if let action = card.action { Text(action).font(.title3.bold()).foregroundStyle(accent) }
             HStack(spacing: 8) {
                 Text(transit.line).font(.headline.bold()).foregroundStyle(.black)
                     .frame(minWidth: 30, minHeight: 30).padding(.horizontal, transit.line.count > 2 ? 6 : 0)
                     .background(accent, in: Capsule())
-                Text("Get off at \(transit.exit)").font(.headline).fixedSize(horizontal: false, vertical: true)
+                Text(card.beside).font(.headline).fixedSize(horizontal: false, vertical: true)
             }
-            // Never a guess: with no stop count from the timetable, no number shows.
-            if let count = stopsLeft.map({ "\($0) stop\($0 == 1 ? "" : "s") left" }) ?? transit.stops.map({ "\($0) stop\($0 == 1 ? "" : "s") total" }) {
-                Text(count).font(.footnote).foregroundStyle(.secondary)
+            ForEach(Array(card.details.enumerated()), id: \.offset) { _, row in
+                Text(row).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(card.spoken)
+        .accessibilityIdentifier("navTransit")
     }
 
     private var map: some View {

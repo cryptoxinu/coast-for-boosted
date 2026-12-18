@@ -54,6 +54,8 @@ struct LiveTrain: Equatable, Sendable {
     var trip: String?
     /// GTFS-rt start_date, yyyymmdd: the service day the trip belongs to.
     var start: String?
+    /// Stations the feed explicitly says this train now skips (SKIPPED stop updates), N or S removed.
+    var skipped: Set<String> = []
 
     /// The part of an NYCT trip id that live and timetable ids share: `<origin hundredths>_<route>..<N|S>`.
     static func key(_ trip: String) -> String? {
@@ -120,6 +122,7 @@ struct SubwayFeed: Equatable, Sendable {
         while let (field, value) = entity.next() {
             guard field == 3, case .bytes(let bytes) = value else { continue }
             var update = ProtoReader(bytes), route = "", tripID: String?, start: String?, cancelled = false, calls: [LiveTrain.Call] = []
+            var skipped: Set<String> = []
             while let (field, value) = update.next() {
                 guard case .bytes(let bytes) = value else { continue }
                 if field == 1 {
@@ -131,16 +134,29 @@ struct SubwayFeed: Equatable, Sendable {
                         // 3 is a cancelled trip.
                         if field == 4, case .number(3) = value { cancelled = true }
                     }
-                } else if field == 2, let call = call(bytes) { calls.append(call) }
+                } else if field == 2 {
+                    switch call(bytes) {
+                    case .call(let call): calls.append(call)
+                    case .skipped(let stop): skipped.insert(stop)
+                    case nil: break
+                    }
+                }
             }
             if cancelled { return tripID == nil ? nil : (LiveTrain(route: route, calls: [], trip: tripID, start: start), true) }
-            return route.isEmpty || calls.isEmpty ? nil : (LiveTrain(route: route, calls: calls, trip: tripID, start: start), false)
+            return route.isEmpty || calls.isEmpty ? nil
+                : (LiveTrain(route: route, calls: calls, trip: tripID, start: start, skipped: skipped), false)
         }
         return nil
     }
 
-    private static func call(_ bytes: ArraySlice<UInt8>) -> LiveTrain.Call? {
-        var update = ProtoReader(bytes), stop = "", times: [Int: Date] = [:]
+    private enum StopUpdate {
+        case call(LiveTrain.Call)
+        /// A station the train now passes without stopping.
+        case skipped(String)
+    }
+
+    private static func call(_ bytes: ArraySlice<UInt8>) -> StopUpdate? {
+        var update = ProtoReader(bytes), stop = "", times: [Int: Date] = [:], skips = false
         while let (field, value) = update.next() {
             switch (field, value) {
             case (4, .bytes(let name)): stop = string(name)
@@ -149,15 +165,17 @@ struct SubwayFeed: Equatable, Sendable {
                 while let (part, value) = event.next() {
                     if part == 2, case .number(let time) = value, time > 0, time < 1 << 34 { times[field] = Date(timeIntervalSince1970: Double(time)) }
                 }
-            case (5, .number(1)): return nil // Skipped stop
+            case (5, .number(1)): skips = true // SKIPPED
             default: break
             }
         }
         // Platforms end in N or S. The planner works with whole stations; alerts need the direction.
         let direction = stop.last.flatMap { $0 == "N" || $0 == "S" ? String($0) : nil }
         if direction != nil { stop.removeLast() }
-        guard !stop.isEmpty, let time = times[2] ?? times[3] else { return nil }
-        return LiveTrain.Call(stop: stop, arrives: time, departs: times[3] ?? time, direction: direction)
+        guard !stop.isEmpty else { return nil }
+        if skips { return .skipped(stop) }
+        guard let time = times[2] ?? times[3] else { return nil }
+        return .call(LiveTrain.Call(stop: stop, arrives: time, departs: times[3] ?? time, direction: direction))
     }
 }
 
@@ -257,6 +275,18 @@ struct LiveTransit: Equatable, Sendable {
     private(set) var alertsFetched: Date?
     static let alertsLast: TimeInterval = 600
     private struct Place: Equatable, Sendable { let feed: String; let train: Int; let call: Int }
+    /// A timetable run a current feed ruled out. It holds until the run reaches the ride's stop to
+    /// get off, or until a newer feed or bus list for its line replaces the one that ruled it out.
+    struct Exclusion: Codable, Equatable, Sendable {
+        let key: RunKey
+        /// The feed, or `bus/<stop>` for a stop's bus list, that ruled it out, and when that was fetched.
+        let line: String
+        let seen: Date
+        let until: Date
+    }
+    /// Runs ruled out, held past their feed going stale and, through the resume file, a relaunch with no signal. Every
+    /// update keeps them, as it keeps the timetable.
+    var held: [Exclusion] = []
 
     init(schedule: (any ScheduleSource)? = nil) { self.schedule = schedule }
 
@@ -310,6 +340,9 @@ struct LiveTransit: Equatable, Sendable {
         buses[stop] = visits
         busesFetched[stop] = fetched
     }
+
+    /// When Bus Time's list for `stop` was fetched. Nil before one.
+    func busesFetched(at stop: String) -> Date? { busesFetched[stop] }
 
     /// A stop's visits, only while as fresh as a subway feed must be. Older ones fall back to the schedule.
     func visits(_ stop: String, at now: Date) -> [LiveBus]? {
@@ -412,7 +445,8 @@ struct LiveTransit: Equatable, Sendable {
             return StopCall(stop: call.stop, name: name, spot: spot, arrives: call.arrives, departs: call.departs)
         }
         let departs = train.calls[first].departs
-        var run: RunKey?, toward = ride.toward
+        // A train the timetable can't match has no known sign: the step names the stop to get off.
+        var run: RunKey?, toward = ""
         if let key = train.trip.flatMap(LiveTrain.key) {
             let days = train.start.flatMap { Int32($0) }.map { [ServiceDay(value: $0)] } ?? Self.days(around: departs)
             if let found = match(key, part: .subway, days: days, near: departs), let network {
@@ -440,7 +474,7 @@ struct LiveTransit: Equatable, Sendable {
             // only Bus Time's own onward call at the exit vouches for it (delta audit R1).
             guard downstream != nil else { return nil }
             return RideDeparture(departs: visit.departs, arrives: onward ?? visit.departs + ride.scheduled * 60, source: onward == nil ? .liveBoarding : .live,
-                                 route: ride.route, toward: ride.toward, run: nil, calls: [], fetched: fetched)
+                                 route: ride.route, toward: TransitMap.title(visit.to), run: nil, calls: [], fetched: fetched)
         }
         if let trip = visit.trip {
             if let found = match(trip, part: .bus, days: Self.days(around: visit.departs), near: visit.departs),
@@ -469,7 +503,7 @@ struct LiveTransit: Equatable, Sendable {
         }
         guard serves else { return nil }
         return RideDeparture(departs: visit.departs, arrives: visit.departs + ride.scheduled * 60, source: .liveBoarding, route: ride.route,
-                             toward: ride.toward, run: nil, calls: [], fetched: fetched)
+                             toward: TransitMap.title(visit.to), run: nil, calls: [], fetched: fetched)
     }
 
     private struct Downstream { let arrives: Date? }
@@ -533,7 +567,85 @@ struct LiveTransit: Equatable, Sendable {
                 for day in Self.days(around: visit.departs) { marks.insert(Self.mark(day, Timetable.fnv1a(trip))) }
             }
         }
+        for kept in held where holds(kept, now: now) { marks.insert(Self.mark(kept.key.day, kept.key.match)) }
         return marks
+    }
+
+    /// A held exclusion is in force until its run is done or a newer feed or bus list for its line, current or not,
+    /// replaces the one that ruled it out.
+    private func holds(_ kept: Exclusion, now: Date) -> Bool {
+        let fetched = kept.line.hasPrefix("bus/") ? busesFetched[String(kept.line.dropFirst(4))] : feeds[kept.line]?.updated
+        return kept.until > now && fetched.map { $0 <= kept.seen } ?? true
+    }
+
+    /// The held exclusions still in force, and the timetable runs of `rides` leaving after `after` that a current feed
+    /// rules out: what the guide holds after each update and the resume file keeps.
+    func exclusions(for rides: [TransitRide], after: Date, now: Date) -> [Exclusion] {
+        var kept = held.filter { holds($0, now: now) }
+        guard let schedule else { return kept }
+        for ride in rides {
+            let line = ride.bus ? "bus/\(ride.from.id)" : Self.feed(ride.route)
+            let seen = ride.bus ? visits(ride.from.id, at: now).flatMap { _ in busesFetched[ride.from.id] }
+                : line.flatMap { isCurrent($0, at: now) ? feeds[$0]?.updated : nil }
+            guard let line, let seen else { continue }
+            for run in schedule.runs(for: ride, after: after, limit: 12) where run.arrives > now {
+                guard let key = run.run, !kept.contains(where: { $0.key == key }), rulesOut(key, for: ride, now: now) else { continue }
+                kept.append(Exclusion(key: key, line: line, seen: seen, until: run.arrives))
+            }
+        }
+        return kept
+    }
+
+    /// A current feed rules out the ride's own timetable run: it cancels it, or a live train or bus stands for it
+    /// and no longer serves the rider. Missing or stale data never does.
+    func excludes(_ ride: TransitRide, now: Date) -> Bool {
+        guard let key = ride.run else { return false }
+        return superseded(ride, now: now).contains(Self.mark(key.day, key.match))
+    }
+
+    /// A current feed rules this timetable run out for the ride: it cancels the run, or lists its train or bus without
+    /// the ride's stops in order, so it skips the stop or has passed it. Missing or stale data never does.
+    /// The train or bus is found by its own trip key, so one the timetable can't resolve to a single run still counts as
+    /// serving the stop.
+    func rulesOut(_ key: RunKey, for ride: TransitRide, now: Date) -> Bool {
+        guard superseded(ride, now: now).contains(Self.mark(key.day, key.match)) else { return false }
+        // Bus Time's trip is the GTFS trip itself; a subway feed's is keyed as the timetable keys it (`superseded`).
+        if ride.bus { return !(visits(ride.from.id, at: now) ?? []).contains { $0.trip.map { Timetable.fnv1a($0) == key.match } ?? false } }
+        func ours(_ trip: String?) -> Bool { trip.flatMap(LiveTrain.key).map { Timetable.fnv1a($0) == key.match } ?? false }
+        let serves = (calls[ride.from.id] ?? []).contains { place in
+            guard isCurrent(place.feed, at: now), let train = feeds[place.feed]?.trains[place.train], ours(train.trip) else { return false }
+            return train.calls.dropFirst(place.call + 1).contains { $0.stop == ride.to.id }
+        }
+        return !serves
+    }
+
+    /// A current feed explicitly says the train awaited now skips the ride's boarding station: by its timetable run, or
+    /// by its live trip when it has no run. Unlike a call gone missing, this can't mean the train left early with the
+    /// rider aboard.
+    func skipsBoarding(_ ride: TransitRide, run key: RunKey?, trip: String?, now: Date) -> Bool {
+        guard !ride.bus else { return false }
+        return feeds.contains { name, feed in
+            isCurrent(name, at: now) && feed.trains.contains { train in
+                guard train.skipped.contains(ride.from.id) else { return false }
+                if let key {
+                    guard let live = train.trip.flatMap(LiveTrain.key), Timetable.fnv1a(live) == key.match else { return false }
+                    let days = train.start.flatMap { Int32($0) }.map { [ServiceDay(value: $0)] } ?? Self.days(around: now)
+                    return days.contains(key.day)
+                }
+                return trip != nil && train.trip == trip
+            }
+        }
+    }
+
+    /// A current feed cancels this timetable run.
+    func cancels(_ key: RunKey, now: Date) -> Bool {
+        feeds.contains { name, feed in
+            isCurrent(name, at: now) && feed.cancelled.contains { train in
+                guard let live = train.trip.flatMap(LiveTrain.key), Timetable.fnv1a(live) == key.match else { return false }
+                let days = train.start.flatMap { Int32($0) }.map { [ServiceDay(value: $0)] } ?? Self.days(around: now)
+                return days.contains(key.day)
+            }
+        }
     }
 
     private static func mark(_ day: ServiceDay, _ match: UInt64) -> String { "\(day.value)-\(match)" }

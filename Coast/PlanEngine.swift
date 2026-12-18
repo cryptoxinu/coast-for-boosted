@@ -4,6 +4,9 @@ struct TripPath: Equatable, Sendable {
     enum Style: Equatable, Sendable { case skate, walk, ride(String) }
     var spots: [Spot]
     let style: Style
+    /// A ride drawn straight through its stops, because the timetable has no shape for it, or a walk with no
+    /// walking route. The map dashes and labels it.
+    var approximate = false
 }
 
 struct TripOption: Identifiable, Equatable, Sendable {
@@ -32,6 +35,8 @@ struct TripOption: Identifiable, Equatable, Sendable {
     private(set) var alert: ServiceAlert?
     /// One per subway ride with an alert that changes it.
     private(set) var impacts: [ServiceImpact] = []
+    /// Lines with no run the rider can take, by name, so the plan can search once more without them.
+    private(set) var stopped: Set<String> = []
     /// Each skated leg's seconds, in order: the pace and the hill.
     private(set) var legs: [LegSeconds] = []
     /// When the rider is outside, skating or walking, as timed: the weather is judged over these, not the whole trip.
@@ -57,7 +62,7 @@ struct TripOption: Identifiable, Equatable, Sendable {
     var skateMiles: Double { draft.moves.reduce(0) { $0 + ($1.walking ? 0 : $1.miles) } }
     var walkMiles: Double { draft.moves.reduce(0) { $0 + ($1.walking ? $1.miles : 0) } }
     var skateMinutes: Double { itinerary.moves.reduce(0) { $0 + ($1.walking ? 0 : $1.minutes) } }
-    /// The first ride leaves at a time from a live feed.
+    /// The first ride leaves at a time from a live feed: a live departure, or live boarding with a scheduled arrival.
     var isLive: Bool { rides.first.map { $0.departs != nil && $0.source != .scheduled } ?? false }
     /// Every ride's departure and arrival come from a live feed, so the arrival is live too.
     var liveArrival: Bool { !rides.isEmpty && rides.allSatisfy { $0.departs != nil && $0.source == .live } }
@@ -122,6 +127,7 @@ struct TripOption: Identifiable, Equatable, Sendable {
             var clock = now
             result.running = true
             result.estimated = false
+            result.stopped = []
             result.legs = []
             result.outside = []
             result.itinerary.steps = draft.steps.map { step in
@@ -141,30 +147,26 @@ struct TripOption: Identifiable, Equatable, Sendable {
                     return .move(move)
                 case .ride(var ride):
                     switch live.departure(for: ride, after: clock, now: now) {
-                    case .at(let next):
-                        // Another line can get there first. Its own stop count applies, and the scheduled terminal doesn't.
-                        ride.liveStops = next.route == ride.route ? nil : next.calls.isEmpty ? ride.stops : next.calls.count - 1
-                        ride.route = next.route
-                        ride.departs = next.departs
-                        // Where the time came from goes with it: a live departure isn't a live arrival.
-                        ride.source = next.source
-                        ride.fetched = next.fetched
-                        ride.wait = next.departs.timeIntervalSince(clock) / 60
-                        ride.minutes = next.arrives.timeIntervalSince(next.departs) / 60
-                    case .notRunning: result.running = false
+                    case .at(let next): ride.take(next, ready: clock)
+                    case .notRunning:
+                        result.running = false
+                        result.stopped.insert(ride.line)
                     case .unknown:
                         ride.departs = nil
                         ride.source = .scheduled
                         ride.fetched = nil
                         ride.timetableDeparts = nil
                         // The router chose its run for its own guess at the rider's pace. Re-timed, check it again:
-                        // still catchable, its wait is exact; missed or unknown, the times are an estimate.
+                        // still catchable, its wait is exact; missed or unknown, the times are an estimate and the
+                        // search's run isn't named as if it still held.
                         if let departs = ride.scheduledDeparts, let arrives = ride.scheduledArrives,
                            departs >= clock + LiveTransit.margin {
                             ride.timetableDeparts = departs
                             ride.wait = departs.timeIntervalSince(clock) / 60
                             ride.minutes = arrives.timeIntervalSince(departs) / 60
                         } else {
+                            ride.scheduledDeparts = nil
+                            ride.scheduledArrives = nil
                             ride.wait = ride.scheduledWait
                             ride.minutes = ride.scheduled
                             result.estimated = true
@@ -181,7 +183,8 @@ struct TripOption: Identifiable, Equatable, Sendable {
         result.impacts = result.rides.compactMap { ride in
             live.impact(for: ride).map { impact in
                 var impact = impact
-                impact.live = ride.departs != nil
+                // Only a current feed shows the line running. A scheduled run proves nothing about an alert.
+                impact.live = ride.source == .live
                 return impact
             }
         }
@@ -189,7 +192,42 @@ struct TripOption: Identifiable, Equatable, Sendable {
     }
 }
 
+extension TransitRide {
+    /// Takes one run: its times, calls and source. Only a live source fills `departs`; a scheduled run fills only the
+    /// scheduled times, so it never reads as live. The wait counts from `ready`, when the rider reaches the stop.
+    mutating func take(_ next: RideDeparture, ready: Date) {
+        // Another line can get there first. Its own stop count applies, and the scheduled terminal doesn't.
+        liveStops = next.route == route ? nil : next.calls.isEmpty ? stops : next.calls.count - 1
+        let sameRun = next.run != nil && next.run == run
+        route = next.route
+        // Two runs of one line can end at different places: the step names the run taken.
+        toward = next.toward
+        departs = next.source == .scheduled ? nil : next.departs
+        // A live run keeps the scheduled times only when it is the same run. Bus Time's arrival without onward calls
+        // is the scheduled one.
+        scheduledDeparts = next.source == .scheduled ? next.departs : sameRun ? scheduledDeparts : nil
+        scheduledArrives = next.source == .live ? (sameRun ? scheduledArrives : nil) : next.arrives
+        // A timetable run found for the re-timed trip is catchable by construction, so it is named.
+        timetableDeparts = next.source == .scheduled ? next.departs : nil
+        if !next.calls.isEmpty { calls = next.calls }
+        run = next.run
+        unserved = false
+        source = next.source
+        fetched = next.fetched
+        wait = next.departs.timeIntervalSince(ready) / 60
+        minutes = next.arrives.timeIntervalSince(next.departs) / 60
+    }
+}
+
 extension TripOption {
+    /// This option with one step of its timed itinerary replaced, everything else as timed: a guided trip's ride takes
+    /// the run the rider boards.
+    func replacing(step index: Int, with step: TransitStep) -> TripOption {
+        var copy = self
+        copy.itinerary.steps[index] = step
+        return copy
+    }
+
     /// Each skated leg's prediction, for the trip's promise. Nil without a battery plan to name the mode.
     func predictions(scale: Double, setup: Setup?) -> [LegPrediction]? {
         guard let mode = battery?.mode, let setup else { return nil }
@@ -246,8 +284,10 @@ enum TripScore {
         }
     }
 
+    /// Apple's transit card is never judged: it has no steps for Coast to guide, so it is never ranked, Recommended or
+    /// Fastest, and its time never feeds a score (S21 §3.7.1 item 3).
     static func judge(_ option: TripOption, _ context: TripContext) -> Verdict {
-        guard option.running else { return Verdict() }
+        guard option.running, option.kind != .apple else { return Verdict() }
         var verdict = Verdict(cost: option.minutes)
         let skating = option.skateMinutes
         if skating > 0.5 {
@@ -276,8 +316,6 @@ enum TripScore {
             verdict.add(.changes, Double(option.rides.count - 1) * 3 + Double(option.draft.extraFares) * 3)
             for impact in option.impacts { verdict.add(.service(impact.label), cost(impact)) }
         }
-        // Apple gives a time but no steps, so prefer an option Coast can explain when they're close.
-        if option.kind == .apple { verdict.add(nil, 5) }
         return verdict
     }
 
@@ -485,7 +523,8 @@ enum TripScore {
             default: break
             }
             if best.battery?.oneWay.reach == .tight { return "Battery is tight." }
-            if let other = options.filter({ $0.kind != .skate && $0.running && $0.timeKnown }).min(by: { $0.minutes < $1.minutes }),
+            // Coast's own ways only: Apple's time is shown beside Coast's transit, never argued with.
+            if let other = options.filter({ $0.kind != .skate && $0.kind != .apple && $0.running }).min(by: { $0.minutes < $1.minutes }),
                other.minutes - best.minutes >= 2 {
                 return "\(Int(other.minutes - best.minutes)) min faster than transit."
             }
@@ -515,23 +554,38 @@ enum TripScore {
     }
 }
 
-/// Different ways to mix skating and transit: skate far or near, skip a change, avoid a line, or walk.
+/// Different ways to mix skating and transit: skate far or near, skip a change, avoid a line, or walk. Each search
+/// gives every trip that arrives sooner with one more ride, and each distinct one is kept.
 enum TransitOptions {
     static let walkingMPH = 3.0
 
+    struct Found: Sendable {
+        var options: [TripOption] = []
+        /// The line sets the searches banned, so a later ban isn't run twice.
+        var bans: [Set<String>] = []
+    }
+
     static func find(_ map: TransitMap, from start: Spot, to end: Spot, at date: Date, skateMPH: Double) -> [TripOption] {
-        var found: [TripOption] = []
-        var seen: Set<String> = []
+        search(map, from: start, to: end, at: date, skateMPH: skateMPH).options
+    }
+
+    static func search(_ map: TransitMap, from start: Spot, to end: Spot, at date: Date, skateMPH: Double) -> Found {
+        var found = Found(), seen: Set<String> = []
         @discardableResult
         func add(_ change: (inout TransitQuery) -> Void) -> Itinerary? {
             var query = TransitQuery(from: start, to: end, date: date, mph: skateMPH)
             change(&query)
-            guard !Task.isCancelled, let trip = map.find(query) else { return nil }
-            let id = (query.skating ? "skate/" : "walk/") + trip.signature
-            if seen.insert(id).inserted { found.append(TripOption(id: id, kind: .transit, draft: trip)) }
-            return trip
+            if !query.banned.isEmpty { found.bans.append(query.banned) }
+            guard !Task.isCancelled else { return nil }
+            let trips = map.itineraries(query)
+            for trip in trips {
+                let id = (query.skating ? "skate/" : "walk/") + trip.signature
+                if seen.insert(id).inserted { found.options.append(TripOption(id: id, kind: .transit, draft: trip)) }
+            }
+            return trips.min { score($0) < score($1) }
         }
-        let best = add { _ in }
+        // The first search allows a fourth ride; the variants keep the router's three.
+        let best = add { $0.maxRides = 4 }
         add { $0.reach = 1.2 }
         // The usual trip with changes, so a skipped change has something to beat.
         let usual = add { $0.reach = 0.5; $0.hops = false }
@@ -541,5 +595,29 @@ enum TransitOptions {
         for line in lines.prefix(3) { add { $0.banned = [line] } }
         if lines.count > 1 { add { $0.banned = Set(lines) } }
         return found
+    }
+
+    /// One more search without lines that aren't running or are suspended where the rider would use them. Nil when
+    /// there are none, or a variant already banned exactly those lines (§3.7.1 item 1: at most one extra search).
+    static func extraBan(_ timed: [TripOption], after bans: [Set<String>]) -> Set<String>? {
+        let lines = timed.reduce(into: Set<String>()) { lines, option in
+            lines.formUnion(option.stopped)
+            lines.formUnion(option.impacts.filter { $0.kind == .suspended }.map(\.line))
+        }
+        guard !lines.isEmpty, !bans.contains(lines) else { return nil }
+        return lines
+    }
+
+    /// The extra search's trips, skating as the first search does.
+    static func banning(_ lines: Set<String>, _ map: TransitMap, from start: Spot, to end: Spot, at date: Date, skateMPH: Double) -> [TripOption] {
+        var query = TransitQuery(from: start, to: end, date: date, mph: skateMPH)
+        query.banned = lines
+        return map.itineraries(query).map { TripOption(id: "skate/" + $0.signature, kind: .transit, draft: $0) }
+    }
+
+    /// The router's own pick among one search's trips (`TransitMap.find`): earliest at the door, with 3 minutes for each
+    /// ride and each extra fare.
+    private static func score(_ trip: Itinerary) -> Double {
+        trip.minutes + 3 * Double(trip.rides.count) + 3 * Double(trip.extraFares)
     }
 }

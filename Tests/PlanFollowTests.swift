@@ -38,7 +38,6 @@ private final class TurnRoutes: RouteSource, @unchecked Sendable {
         return [planned(route)]
     }
 
-    func transitMinutes(from: Spot, to: Spot) async throws -> Double { throw PlanFailure.noRoute }
 }
 
 /// Apple on foot between the Grid's start and end: north on a footpath, then along Wythe Ave. Not a street either
@@ -158,6 +157,7 @@ final class PlanFollowTests: XCTestCase {
         XCTAssertTrue(walk.followRoutes.isEmpty, "No cycling turns stand in for walking ones")
         XCTAssertEqual(walk.routeNote, TripPlanner.walkEstimate)
         XCTAssertEqual(walk.paths.first?.spots, [start, end], "A straight line, not the skate's streets drawn as the walk")
+        XCTAssertEqual(walk.paths.first?.approximate, true, "The map line is marked approximate")
         XCTAssertGreaterThan(walk.minutes, 0)
         XCTAssertEqual(walk.itinerary.moves.first?.unverified, true)
     }

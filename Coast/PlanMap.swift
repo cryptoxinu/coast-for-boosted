@@ -60,8 +60,10 @@ struct PlanMap: UIViewRepresentable {
     let recenter: Int
 
     final class StreetOverlay: MKMultiPolyline { var kind = StreetKind.shared }
-    final class RouteLine: MKPolyline { var casing = false; var style = TripPath.Style.skate }
+    final class RouteLine: MKPolyline { var casing = false; var style = TripPath.Style.skate; var approximate = false }
     final class Pin: MKPointAnnotation { var isDestination = false; var color = UIColor.white }
+    /// Names a ride drawn straight through its stops, at the middle of the line.
+    final class Approximate: MKPointAnnotation {}
 
     @MainActor
     final class Coordinator: NSObject, MKMapViewDelegate {
@@ -94,6 +96,8 @@ struct PlanMap: UIViewRepresentable {
             renderer.lineCap = .round
             renderer.lineJoin = .round
             if line.style == .walk, !line.casing { renderer.lineWidth = 4; renderer.lineDashPattern = [1, 9] }
+            // Long dashes, unlike a walk's dots, for a ride whose real track isn't known.
+            if line.approximate { renderer.lineDashPattern = [10, 8]; renderer.lineCap = .butt }
             renderer.strokeEnd = UIAccessibility.isReduceMotionEnabled ? 1 : 0
             return renderer
         }
@@ -119,6 +123,16 @@ struct PlanMap: UIViewRepresentable {
         }
 
         func mapView(_ map: MKMapView, viewFor annotation: any MKAnnotation) -> MKAnnotationView? {
+            if let note = annotation as? Approximate {
+                let view = map.dequeueReusableAnnotationView(withIdentifier: "approximate") as? MKMarkerAnnotationView
+                    ?? MKMarkerAnnotationView(annotation: note, reuseIdentifier: "approximate")
+                view.annotation = note
+                view.glyphImage = UIImage(systemName: "scribble")
+                view.markerTintColor = UIColor(white: 0.3, alpha: 1)
+                view.titleVisibility = .visible
+                view.displayPriority = .defaultHigh
+                return view
+            }
             guard let pin = annotation as? Pin else { return nil }
             if pin.isDestination {
                 let view = map.dequeueReusableAnnotationView(withIdentifier: "end") as? MKMarkerAnnotationView
@@ -198,8 +212,15 @@ struct PlanMap: UIViewRepresentable {
                 let line = RouteLine(coordinates: path.spots.map(\.coordinate), count: path.spots.count)
                 line.casing = casing
                 line.style = path.style
+                line.approximate = path.approximate
                 map.addOverlay(line, level: .aboveLabels)
             }
+        }
+        for path in paths where path.approximate && path.spots.count > 1 {
+            let note = Approximate()
+            note.title = PlanStep.approximate
+            note.coordinate = path.spots[path.spots.count / 2].coordinate
+            map.addAnnotation(note)
         }
         state.draw(map)
         func pin(_ name: String, _ spot: Spot, _ color: UIColor, end: Bool = false) {

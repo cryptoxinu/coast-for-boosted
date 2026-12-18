@@ -56,6 +56,8 @@ final class WatchSender: NSObject, WCSessionDelegate {
     var onCommand: ((WatchCommand) -> WatchCommandReply)?
     /// Heart rate from a finished Watch workout. Arrives once per workout, queued by watchOS.
     var onHeartRate: ((WatchHeartRate) -> Void)?
+    /// The Watch's word on a trip workout: it runs, or it couldn't start.
+    var onWorkoutAck: ((WatchWorkoutAck) -> Void)?
     private var complicationTransfer = ComplicationTransferPolicy()
     /// The newest packet with board readings, kept after the board disconnects so the watch
     /// and complications can show a last known snapshot with its time. Saved across launches.
@@ -259,6 +261,15 @@ final class WatchSender: NSObject, WCSessionDelegate {
     }
 
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+        if let field = userInfo[WatchWorkoutAck.key] {
+            guard let data = field as? Data, data.count <= 1_024,
+                  let ack = try? JSONDecoder().decode(WatchWorkoutAck.self, from: data) else {
+                Logger(subsystem: "Coast", category: "Watch").notice("Discarded invalid workout answer.")
+                return
+            }
+            Task { @MainActor [weak self] in self?.onWorkoutAck?(ack) }
+            return
+        }
         guard let data = userInfo[WatchHeartRate.key] as? Data else { return }
         guard let payload = WatchHeartRate.decode(data) else {
             Logger(subsystem: "Coast", category: "Watch").notice("Discarded invalid heart rate.")

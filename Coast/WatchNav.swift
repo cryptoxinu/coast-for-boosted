@@ -32,6 +32,96 @@ struct WatchNav: Codable, Equatable, Sendable {
         let stops: Int?
         /// Only from stops actually passed. Nil when unknown, as underground.
         let stopsLeft: Int?
+        // S21, optional so a Watch with the older decoder still reads the packet, and the version stays 1.
+        /// "Board", "Ride" or "Exit".
+        var action: String? = nil
+        var toward: String? = nil
+        /// The run's departure from the boarding stop.
+        var departs: Date? = nil
+        /// "live", "live boarding" or "scheduled": where `departs` comes from.
+        var source: String? = nil
+        /// The next stop's name, known from stops counted or a live arrival. Otherwise see `nextAbout`.
+        var next: String? = nil
+        /// The run's arrival at the exit, shown instead of `departs` once aboard. Live only when `source` is "live".
+        var arrives: Date? = nil
+        /// The next stop by the timetable's times alone: an estimate, shown as one.
+        var nextAbout: String? = nil
+        /// A line the live feed swapped in goes to the stop to get off, not toward its terminal.
+        var to: String? = nil
+        /// When the live times were fetched. Nil for scheduled ones.
+        var fetched: Date? = nil
+        /// Set on the Watch once the times have expired: whole minutes since they were last seen, shown with an estimate
+        /// and no action. The phone never sends it.
+        var lastSeen: Int? = nil
+
+        /// Live times last this long after their fetch, as on the phone (`LiveTransit.staleAfter`). A phone that says
+        /// nothing for as long leaves its times aged too, live or not.
+        static let feedLife: TimeInterval = 300
+
+        /// The transit card on the Watch: the action, what goes beside the line's badge, the rows under it, and the
+        /// whole as VoiceOver reads it.
+        struct Card: Equatable, Sendable {
+            var action: String?
+            var beside: String
+            var details: [String]
+            var spoken: String
+        }
+
+        func card(stopsLeft: Int?) -> Card {
+            let rows = rows(stopsLeft: stopsLeft)
+            // After the action and the line's row: the time, "Get off at", stops. The badge names the line itself.
+            var details = Array(rows.dropFirst(action == nil ? 1 : 2))
+            let heading = toward.map { "toward \($0)" } ?? to.map { "to \($0)" }
+            // A phone from before S21 names neither: the stop to get off goes beside the badge.
+            let beside = heading ?? (details.isEmpty ? "" : details.removeFirst())
+            let spoken = rows.joined(separator: ", ").replacingOccurrences(of: " · ", with: ", ")
+            return Card(action: action, beside: beside, details: details, spoken: spoken)
+        }
+
+        /// The times as an estimate last seen at `asOf`: no action, since Board, Ride or Exit may no longer hold, no source
+        /// word and no next stop. Aboard, the arrival; before, the departure.
+        func aged(asOf: Date, now: Date) -> Transit {
+            var aged = self
+            let aboard = action == "Ride" || action == "Exit"
+            // Aboard, a departure already past is no use, even with no arrival to show.
+            if aboard { aged.departs = nil } else { aged.arrives = nil }
+            aged.action = nil
+            aged.source = nil
+            aged.next = nil
+            aged.nextAbout = nil
+            aged.lastSeen = Int(now.timeIntervalSince(asOf) / 60)
+            return aged
+        }
+
+        /// What the Watch shows, top to bottom: the action first, then the line and where it goes, then the time with
+        /// its source word (the departure, or the arrival once aboard), the stop to get off at, stops left and the next stop, known or about. The time is formatted on the Watch, in its own locale.
+        func rows(stopsLeft shownLeft: Int?) -> [String] {
+            var rows: [String] = []
+            if let action { rows.append(action) }
+            rows.append(toward.map { "\(line) toward \($0)" } ?? to.map { "\(line) to \($0)" } ?? line)
+            // Aboard, the useful time is the arrival. The words match the phone's.
+            // Aged, in the phone's words: "about 1:45 AM · last seen 6 min ago".
+            if let lastSeen, let time = arrives ?? departs {
+                let about = "about \(time.formatted(date: .omitted, time: .shortened)) · last seen \(lastSeen) min ago"
+                rows.append(arrives == nil ? about : "Arrive \(about)")
+            } else if action == "Ride" || action == "Exit", let arrives {
+                rows.append("Arrive \(arrives.formatted(date: .omitted, time: .shortened))"
+                            + (source.map { $0 == "live" ? " · live" : " · scheduled" } ?? ""))
+            } else if let departs {
+                rows.append("\(departs.formatted(date: .omitted, time: .shortened))"
+                            + (source.map { $0 == "live boarding" ? " · live · arrival scheduled" : " · \($0)" } ?? ""))
+            }
+            rows.append("Get off at \(exit)")
+            // Never a guess: with no stop count from the timetable, no number shows.
+            if let count = shownLeft.map({ "\($0) stop\($0 == 1 ? "" : "s") left" })
+                ?? stops.map({ "\($0) stop\($0 == 1 ? "" : "s") total" }) { rows.append(count) }
+            if let next {
+                rows.append("Next: \(next)")
+            } else if let nextAbout {
+                rows.append("Next stop about \(nextAbout)")
+            }
+            return rows
+        }
     }
 
     /// `id` tells a repeat from a new cue; `kind` tells a turn ahead from leaving the route.
@@ -80,6 +170,24 @@ struct WatchNav: Codable, Equatable, Sendable {
     }
 
     func isFresh(at now: Date) -> Bool { now <= validUntil }
+
+    /// When the train or bus times stop holding: the live feed's expiry, or the phone's silence.
+    var transitExpires: Date? { transit.map { ($0.fetched ?? sentAt) + Transit.feedLife } }
+
+    /// When the page redraws: the distance ages, the train's times expire, then each minute "last seen" counts on, for
+    /// an hour.
+    var redraws: [Date] {
+        guard let transit, let expires = transitExpires else { return [validUntil] }
+        let seen = transit.fetched ?? sentAt
+        let minutes = (Int(Transit.feedLife / 60) + 1)...(Int(Transit.feedLife / 60) + 60)
+        return ([validUntil, expires] + minutes.map { seen + Double($0) * 60 }).sorted()
+    }
+
+    /// The train or bus as the Watch shows it now: as sent, or once expired an aged estimate.
+    func shownTransit(at now: Date) -> Transit? {
+        guard let transit, let expires = transitExpires, now >= expires else { return transit }
+        return transit.aged(asOf: transit.fetched ?? sentAt, now: now)
+    }
 
     /// What the Watch shows at a moment. Only a distance ages: once it is old, the arrow and instruction give way
     /// to "Check iPhone", as the Live Activity's "Check Coast" does, so an old turn is never taken as current. A leg,

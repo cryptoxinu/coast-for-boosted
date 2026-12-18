@@ -2,8 +2,8 @@ import Foundation
 import OSLog
 
 /// What a followed trip needs to pick up after Coast is closed mid-trip: the accepted legs and street
-/// routes, the leg it was on and who was navigating, and the trip monitor, so a resume checks the deadline first
-/// (S22). One file, written on each leg change, after a reroute and every 30 s, kept out of backups and removed at
+/// routes, each ride's timetable run and calls (S21), the leg it was on and who was navigating, and the trip monitor,
+/// so a resume checks the deadline first (S22). One file, written on each leg change, after a reroute and every 30 s, kept out of backups and removed at
 /// End or arrival. The monitor keeps at most 20 min of positions, one per 10 s; no ride data: the recorded ride keeps
 /// its own files.
 struct TripSnapshot: Codable, Equatable, Sendable {
@@ -16,12 +16,20 @@ struct TripSnapshot: Codable, Equatable, Sendable {
     struct Ride: Codable, Equatable, Sendable {
         let route: String, toward: String, from: Stop, to: Stop, path: [Spot]
         let scheduledWait: Double, scheduled: Double, wait: Double, minutes: Double, liveStops: Int?
-        /// The run's stops, so a resumed ride counts them. Nil in older files, and then no count is shown.
+        /// S21. Nil in older files, which then resume on the plan's averages.
+        var run: RunKey? = nil
+        var source: TimeSource? = nil
         var calls: [StopCall]? = nil
+        var scheduledDeparts: Date? = nil
+        var scheduledArrives: Date? = nil
+        /// The run was ruled out and none replaced it. Nil in older files.
+        var unserved: Bool? = nil
     }
     struct Move: Codable, Equatable, Sendable {
         let from: Spot, to: Spot, toward: String, miles: Double, minutes: Double, station: Double
         let inStation: Bool, walking: Bool
+        /// S21: the station exit a street leg starts from. Nil in older files.
+        var entrance: Entrance? = nil
     }
     enum Step: Codable, Equatable, Sendable { case move(Move), ride(Ride) }
 
@@ -34,6 +42,11 @@ struct TripSnapshot: Codable, Equatable, Sendable {
     let leg: Int
     /// When leg `leg` began, so a resumed ride keeps its times and deadline. Nil in older files.
     let legStarted: Date?
+    /// When the rider was counted on that ride leg's platform, so a resumed trip never boards a run that left before
+    /// it. Nil in older files and off a ride.
+    let platform: Date?
+    /// Runs ahead a feed ruled out, with that feed's time, so a relaunch with no signal never offers them back. Nil when none, and in older files.
+    let exclusions: [LiveTransit.Exclusion]?
     let navigator: Navigator
     let skate: Bool
     let steps: [Step]
@@ -69,6 +82,9 @@ struct TripSnapshot: Codable, Equatable, Sendable {
         saved = now
         leg = guide.index
         legStarted = guide.legStarted
+        platform = guide.reachedPlatform
+        let exclusions = guide.exclusions(at: now)
+        self.exclusions = exclusions.isEmpty ? nil : exclusions
         self.navigator = navigator
         skate = guide.option.kind == .skate
         self.routes = routes
@@ -76,11 +92,12 @@ struct TripSnapshot: Codable, Equatable, Sendable {
             switch step {
             case .move(let m):
                 .move(Move(from: m.from, to: m.to, toward: m.toward, miles: m.miles, minutes: m.minutes, station: m.station,
-                           inStation: m.inStation, walking: m.walking))
+                           inStation: m.inStation, walking: m.walking, entrance: m.entrance))
             case .ride(let r):
                 .ride(Ride(route: r.route, toward: r.toward, from: Stop(r.from), to: Stop(r.to), path: r.path,
                            scheduledWait: r.scheduledWait, scheduled: r.scheduled, wait: r.wait, minutes: r.minutes,
-                           liveStops: r.liveStops, calls: r.calls.isEmpty ? nil : r.calls))
+                           liveStops: r.liveStops, run: r.run, source: r.source, calls: r.calls.isEmpty ? nil : r.calls,
+                           scheduledDeparts: r.scheduledDeparts, scheduledArrives: r.scheduledArrives, unserved: r.unserved ? true : nil))
             }
         }
     }
@@ -90,12 +107,16 @@ struct TripSnapshot: Codable, Equatable, Sendable {
         let steps: [TransitStep] = steps.map { step in
             switch step {
             case .move(let m):
-                .move(TransitMove(from: m.from, to: m.to, toward: m.toward, miles: m.miles, minutes: m.minutes, station: m.station,
-                                  inStation: m.inStation, walking: m.walking))
+                var move = TransitMove(from: m.from, to: m.to, toward: m.toward, miles: m.miles, minutes: m.minutes, station: m.station,
+                                       inStation: m.inStation, walking: m.walking)
+                move.entrance = m.entrance
+                return .move(move)
             case .ride(let r):
-                .ride(TransitRide(route: r.route, toward: r.toward, from: r.from.stop, to: r.to.stop, path: r.path,
+                // A live departure isn't kept: it is fetched afresh. The scheduled run is, so the timetable can find it again.
+                return .ride(TransitRide(route: r.route, toward: r.toward, from: r.from.stop, to: r.to.stop, path: r.path,
                                   scheduledWait: r.scheduledWait, scheduled: r.scheduled, wait: r.wait, minutes: r.minutes,
-                                  liveStops: r.liveStops, calls: r.calls ?? []))
+                                  liveStops: r.liveStops, run: r.run, source: .scheduled, calls: r.calls ?? [],
+                                  scheduledDeparts: r.scheduledDeparts, scheduledArrives: r.scheduledArrives, unserved: r.unserved ?? false))
             }
         }
         return TripOption(id: optionID ?? "resumed", kind: skate ? .skate : .transit, draft: Itinerary(steps: steps, extraFares: 0))

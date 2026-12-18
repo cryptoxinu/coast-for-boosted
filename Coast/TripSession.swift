@@ -34,10 +34,21 @@ protocol TripPromising: AnyObject {
     func switched(trip: UUID)
     /// The trip closed. Only an arrived trip is compared.
     func closed(trip: UUID, arrived: Bool)
-    /// Coast took a new route on its own. The check stays, noted as rerouted (S22).
-    func rerouted(trip: UUID)
+    /// Coast took a new route on its own. The check stays, noted as rerouted (S22). On a skate leg (counting skate
+    /// legs from 0), the leg is compared with its new way from here.
+    func rerouted(trip: UUID, skating: (leg: Int, way: LegReroute)?)
     /// Battery left at the destination while `ride` records a leg of the promised trip: the Plan's own figure.
     func arrival(riding ride: Ride) -> Arrival?
+}
+
+/// Apple's transit arrival from where the rider is now, for the re-check before boarding.
+@MainActor
+protocol AppleTransitChecking: AnyObject {
+    /// Apple Maps' expected arrival by transit at `to`, leaving at `leaving`, from the current location. Nil when Apple
+    /// gives no time, fails or is throttled.
+    func transitArrival(to: Spot, leaving: Date) async -> Date?
+    /// The one-tap handoff: Apple Maps' transit directions from the current location to `to`.
+    func handoff(to: Spot, name: String) -> DirectionsHandoff
 }
 
 /// The haptic and notification for a trip that ends on its own (S22). `SystemTripAlerts` is the real one.
@@ -77,7 +88,8 @@ final class TripSession {
         var until: Date { at + TripSession.resumeWindow }
     }
     private(set) var ending: Ending?
-    /// "New route · 2 min longer", shown for a minute after a reroute.
+    /// "New route · 2 min longer" after a reroute, or "L running 6 min late · arrive 2:15 AM" after new live times,
+    /// shown for a minute.
     struct RouteNote: Equatable { let text: String; let at: Date }
     private(set) var note: RouteNote?
     /// One line in the trip view when a paired Watch has no workout to keep this trip's turns on the wrist (S18).
@@ -88,8 +100,9 @@ final class TripSession {
     static let watchInstallNote = "Install the Coast Watch app for turns on your wrist."
     /// Starts the Watch workout for a trip. Nil in previews.
     @ObservationIgnored var workouts: (any TripWorkoutStarting)?
-    /// "Track trips as Watch workouts", read at each Start so a change applies from the next trip.
-    @ObservationIgnored var tracksTrips: () -> Bool = { true }
+    /// "Track trips as Watch workouts", read at each Start so a change applies from the next trip. Nil in Demo, which
+    /// opens no workout and doesn't fix the trip's choice either.
+    @ObservationIgnored var tracksTrips: () -> Bool? = { true }
     /// This trip is a Watch workout: the setting was on at Start and the Watch app started.
     @ObservationIgnored private var workout = false
     /// This start's try at the Watch workout, in tenths of a second since the trip began: a Resume of the same trip is a
@@ -97,6 +110,45 @@ final class TripSession {
     @ObservationIgnored private var attempt: Int?
     /// "Track trips as Watch workouts", fixed at the trip's first Start: Resume, after an end or a relaunch, keeps it. A change applies from the next trip.
     @ObservationIgnored private var consent: (trip: UUID, tracks: Bool)?
+    /// Whether this trip asked the Watch for its workout, and whether the Watch has said it runs.
+    @ObservationIgnored private var launched = false
+    /// The rider handed the rest of the trip to another app: Apple's transit, or a missed connection's recovery.
+    /// Until they follow in Coast again or a leg brings Coast back, Coast's own runs are neither fetched nor spoken of:
+    /// they contradict the way the rider chose.
+    @ObservationIgnored private var restElsewhere = false
+    /// The start of the guide's ride on a trip without a Watch workout. It keeps that choice after the trip.
+    @ObservationIgnored private var quietRide: Date?
+    /// When the guide asked for a ride with trip workouts Off, until that start lands or fails. The start can land after
+    /// the rider taps "I've arrived" or closes the trip, and its ride still carries the choice.
+    @ObservationIgnored private var quietStart: Date?
+    /// The board takes a start's odometer reading only within 6 s of asking (`BoardSession.boundaryReceived`); this
+    /// adds room for the hops to the main actor. A start not landed by then failed, so a later ride is the rider's own.
+    static let quietStartFor: TimeInterval = 10
+    @ObservationIgnored private var watchRuns = false
+    /// "Apple Maps now 6 min faster", before boarding (S21): minutes Apple would save. Shown with Open in Maps; Coast
+    /// never switches on its own.
+    private(set) var appleFaster: Int?
+    /// Set by the app for guided trips. Nil: no re-check.
+    @ObservationIgnored weak var apple: (any AppleTransitChecking)?
+    /// The timetable for a resumed trip's re-timing. Tests give a fixed one.
+    @ObservationIgnored var loadSchedule: @MainActor () async -> (any ScheduleSource)? = { await TransitMap.load(at: .now) }
+    /// The live fetch in flight, and the resumed trip's timetable load. Tests await them.
+    @ObservationIgnored private(set) var fetching: Task<Void, Never>?
+    @ObservationIgnored private(set) var loading: Task<Void, Never>?
+    @ObservationIgnored private(set) var checking: Task<Void, Never>?
+    /// When live times are fetched next, on the trip's one timer (S23).
+    @ObservationIgnored private(set) var refreshAt: Date?
+    /// When the live time on the Lock Screen and Watch stops being live: its feed's expiry, also the Live Activity's
+    /// stale date. Underground nothing else redraws them.
+    @ObservationIgnored private var staleAt: Date?
+    /// A live notice's Lock Screen alert, waiting for the next publish. Off screen it goes out even with turn voice off:
+    /// the haptic can't play there, and the alert is all the rider would feel.
+    @ObservationIgnored private var noticeAlert: AlertConfiguration?
+    @ObservationIgnored private var appleAsked = Date.distantPast
+    /// Apple's check runs at most this often.
+    static let appleEvery: TimeInterval = 120
+    /// Apple must save at least this much to be offered.
+    static let appleBetter: TimeInterval = 5 * 60
     /// When the one timer wakes next: a turn pause, the trip's deadline, the end of Resume or the arrived screen's close.
     private(set) var wakeAt: Date?
 
@@ -128,6 +180,11 @@ final class TripSession {
     /// Traffic and rough-surface weight of a route, as Plan picks a skate leg's streets. Set by the app.
     /// Plan's clock for ranking a reroute's alternates, with what the plan has loaded now.
     @ObservationIgnored var ranking: () -> RerouteRanking = { RerouteRanking() }
+    /// Apple Maps' pause after it throttles, shared with Plan's requests.
+    @ObservationIgnored var maps = MapsPause.shared
+    /// With the old route kept after a reroute: Apple's way back, and where on it and on the route the two join. Kept
+    /// until the rider is back on route, a new route lands or the leg changes.
+    @ObservationIgnored private var joining: (leg: Int, way: RouteIndex, lead: Double, merge: Double)?
     @ObservationIgnored private var sequence: Int64 = 0
     @ObservationIgnored private var lastNav: WatchNav?
     /// Bumped to drop an observation of the board session that belongs to a closed trip.
@@ -160,6 +217,11 @@ final class TripSession {
         self.alerts = alerts
         self.clock = clock
         voice.clock = clock
+        // Low Power Mode turned on or off: the next live fetch is timed again. Posted on any thread.
+        // The session lives as long as the app, so the observer stays.
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: nil) { [weak self] _ in
+            Task { @MainActor in self?.retime() }
+        }
     }
 
     /// The last navigator the rider picked. Coast until they pick another.
@@ -176,6 +238,25 @@ final class TripSession {
         return guide.wantsRide || guide.recording
     }
     var external: Bool { navigator != .coast }
+    /// The rest of the trip is in Maps: the phone's step card shows that, with no step haptic or announcement of Coast's
+    /// own legs.
+    var restInMaps: Bool { silent }
+
+    /// Marks a packet's ride with the trip's workout choice: false for the guide's ride on a trip whose workouts are
+    /// off, in every packet for that ride, reconnects and the time after the trip included, so neither the phone's
+    /// launcher nor the Watch's own join opens a workout for it. Other rides carry nothing.
+    func stampRide(_ packet: inout WatchPacket) {
+        guard let ride = packet.rideStart else { return }
+        if guidedRideWithoutWorkout {
+            quietRide = ride
+            quietStart = nil
+        } else if let asked = quietStart, ride >= asked, clock() <= asked + Self.quietStartFor {
+            // The guide's own start, landing after the trip stopped guiding.
+            quietRide = ride
+            quietStart = nil
+        }
+        packet.rideWorkout = ride == quietRide ? false : nil
+    }
 
     // MARK: Lifecycle
 
@@ -194,6 +275,9 @@ final class TripSession {
         closeAt = nil
         self.routes = routes
         self.navigator = navigator
+        restElsewhere = false
+        // An older trip's start still waiting is not this trip's.
+        quietStart = nil
         if remembers { remember(navigator) }
         resumable = nil
         problem = nil
@@ -215,6 +299,11 @@ final class TripSession {
         rebasing = false
         location.onFixes = { [weak self] fixes in self?.ingest(fixes) }
         beginWorkout(guide)
+        appleFaster = nil
+        appleAsked = .distantPast
+        // The plan's times are fresh when the trip starts, so the first refresh waits.
+        fetchedAt = clock()
+        refreshAt = guide.refreshes ? clock() + refreshDelay(guide) : nil
         activity.start(state, at: clock(), deadline: deadline)
         refresh()
         armWake()
@@ -231,7 +320,9 @@ final class TripSession {
         let streets = guide.legs.filter(\.needsStreetRoute), missing = streets.filter { routes[$0.id] == nil }
         let none = "No street directions for \(missing.map(\.title).formatted(.list(type: .and)))."
         let coast = missing.isEmpty ? Self.keeps : missing.count == streets.count ? none : "\(Self.keeps) \(none)"
-        return (preferred == .google && google == nil ? .coast : preferred, coast, handoff(.apple), google)
+        // Coast routed the trains and buses itself, so it guides them by default; Maps stays one tap away (S21 item 8).
+        let pick = guide.legs.contains { $0.kind == .ride } ? .coast : preferred
+        return (pick == .google && google == nil ? .coast : pick, coast, handoff(.apple), google)
     }
 
     static let keeps = "Keeps this exact route."
@@ -286,7 +377,8 @@ final class TripSession {
         }
         let guide = TripGuide(option: snapshot.option, alternatives: [], destination: snapshot.destination, live: LiveTransit(),
                               control: control, source: source, clock: clock, id: snapshot.id)
-        guide.resume(at: snapshot.leg, started: snapshot.started, legStarted: snapshot.legStarted)
+        guide.resume(at: snapshot.leg, started: snapshot.started, legStarted: snapshot.legStarted, platform: snapshot.platform,
+                     exclusions: snapshot.exclusions ?? [])
         if let tracks = snapshot.tracks { consent = (snapshot.id, tracks) }
         // Ended on its own, then Coast was killed: the rider's Resume is the one Resume would have given on screen.
         if let ended = snapshot.ended {
@@ -332,6 +424,21 @@ final class TripSession {
         // new one.
         pendingReroute = followed != nil
         rebasing = pendingReroute
+        reloadTimes(guide)
+    }
+
+    /// The live times were lost with Coast: the timetable comes back for the rides still ahead, then a fetch at once.
+    private func reloadTimes(_ guide: TripGuide) {
+        guard guide.legs[guide.index...].contains(where: { $0.kind == .ride }) else { return }
+        let load = loadSchedule
+        loading = Task { [weak self] in
+            let schedule = await load()
+            guard let self, self.guide === guide, guide.state == .active else { return }
+            if let schedule { guide.adopt(schedule) }
+            self.loading = nil
+            self.fetchLive()
+            self.publish()
+        }
     }
 
     /// Resume after an automatic end, within 10 min: follows again from here on a new route, the same trip and
@@ -347,13 +454,16 @@ final class TripSession {
         self.ending = nil
         guide.reopen()
         start(guide, routes: routes, navigator: .coast, remembers: false, monitor: monitor, gate: gate)
+        // Relaunched, the trip has no timetable yet: the rides ahead get it back, and the run boarded is found again in
+        // it from here.
+        if guide.live.schedule == nil { reloadTimes(guide) }
         guard followed != nil else { return }
         // Owed until a request is admitted or the follower joins, so a gate still backing off leaves a pointer, not a
         // stranded follower.
         pendingReroute = true
         rebasing = here == nil
         guard let street else { return }
-        if gate.decide(now: clock()) == .reroute {
+        if mayReroute() {
             pendingReroute = false
             reroute(from: street)
         } else {
@@ -368,24 +478,49 @@ final class TripSession {
         workout = false
         attempt = nil
         watchNote = nil
-        let tracks = consent.flatMap { $0.trip == guide.id ? $0.tracks : nil } ?? tracksTrips()
-        consent = (guide.id, tracks)
+        launched = false
+        watchRuns = false
+        if consent?.trip != guide.id { consent = tracksTrips().map { (guide.id, $0) } }
+        // Demo: no workout, no line, and nothing decided for a Resume after it.
+        guard let tracks = consent?.tracks else { return }
         guard let workouts, workouts.paired else { return }
         guard workouts.installed else { watchNote = Self.watchInstallNote; return }
         guard tracks, workouts.ready else { watchNote = Self.watchOpenNote; return }
         workout = true
         let this = Int(tenths)
         attempt = this
+        launched = true
         let skating = guide.legs.contains(where: \.skates)
         let trip = guide.id
         Task { [weak self] in
             let started = await workouts.start(skating: skating)
-            // Only this trip's attempt: another trip's first attempt has the same number.
-            guard let self, self.guide?.id == trip, self.attempt == this, !started else { return }
+            // Only this trip's attempt: another trip's first attempt has the same number. The Watch's own word that the
+            // workout runs outranks a launch that answered late or wrongly.
+            guard let self, self.guide?.id == trip, self.attempt == this, !started, !self.watchRuns else { return }
             self.workout = false
             self.watchNote = Self.watchOpenNote
             self.publish()
         }
+    }
+
+    /// The Watch's word on the workout this trip asked for: it runs, or it couldn't start, as when Health is refused on
+    /// the Watch. Only for this trip and attempt. Without a launch, nothing changes.
+    func watchWorkout(_ ack: WatchWorkoutAck) {
+        // A definitive answer names this trip and this attempt: one naming no trip, even within the launch's window,
+        // could be another trip's.
+        guard live, let guide, launched, consent?.trip == guide.id, consent?.tracks == true,
+              ack.trip == guide.id, let answered = ack.attempt, answered == attempt else { return }
+        switch ack.state {
+        case .running:
+            watchRuns = true
+            workout = true
+            watchNote = nil
+        case .refused:
+            watchRuns = false
+            workout = false
+            watchNote = Self.watchOpenNote
+        }
+        publish()
     }
 
     /// Where the rider is, from a fix of the last 2 min.
@@ -406,16 +541,21 @@ final class TripSession {
         store.clear()
     }
 
-    /// Scene active: restarts location that was denied, made approximate or stopped while away.
+    /// Scene active: restarts location that was denied, made approximate or stopped while away, and fetches live times
+    /// at once, whatever the timer says (S23).
     func becameActive() {
         foreground = true
         voice.reset()
         guard live, let guide, guide.state == .active else { return }
         location.start(precision)
+        fetchLive()
     }
 
     /// The scene left the screen. A station radius no longer ends a recording on its own (Release20-Bluetooth M1).
-    func resignedActive() { foreground = false }
+    func resignedActive() {
+        foreground = false
+        retime()
+    }
 
     /// Done on the arrived screen, or after End.
     func close() {
@@ -425,9 +565,19 @@ final class TripSession {
         guide = nil
         routes = [:]
         follower = nil
+        joining = nil
         ending = nil
         note = nil
+        appleFaster = nil
         closeAt = nil
+        refreshAt = nil
+        staleAt = nil
+        fetching?.cancel()
+        fetching = nil
+        loading?.cancel()
+        loading = nil
+        checking?.cancel()
+        checking = nil
         wake?.cancel()
         wakeAt = nil
     }
@@ -472,6 +622,8 @@ final class TripSession {
         guide.choose(option)
         guard guide.option.id == option.id else { return }
         if was != option.id {
+            // Apple's time was compared with the way the rider left.
+            appleFaster = nil
             promises?.switched(trip: guide.id)
             // The deadline belongs to the way now taken.
             monitor = rebasedMonitor(guide)
@@ -482,6 +634,13 @@ final class TripSession {
     }
 
     func setVoice(_ on: Bool) { voice.set(on: on) }
+
+    /// The rider's tap on "Apple Maps now 6 min faster": the rest of the trip in Apple Maps by transit. Coast's turns
+    /// pause as for any handoff and "Follow in Coast" brings them back.
+    func openAppleTransit(opener: any MapsOpening) async {
+        guard let guide, guide.state == .active, let apple, let end = guide.destinationSpot else { return }
+        await open(apple.handoff(to: end, name: guide.destination), opener: opener, remembers: false, rest: true)
+    }
 
     /// Hands the current leg to Maps or Google Maps. The trip, its recording and the accepted route stay.
     func handOff(to app: Navigator, opener: any MapsOpening) async {
@@ -495,10 +654,10 @@ final class TripSession {
     /// them back. A recovery isn't the rider's pick of navigator, so it isn't remembered.
     func recoverMissed(opener: any MapsOpening) async {
         guard let guide, guide.state == .active, let rest = RouteRecovery.rest(guide) else { return }
-        await open(rest, opener: opener, remembers: false)
+        await open(rest, opener: opener, remembers: false, rest: true)
     }
 
-    private func open(_ handoff: DirectionsHandoff, opener: any MapsOpening, remembers: Bool) async {
+    private func open(_ handoff: DirectionsHandoff, opener: any MapsOpening, remembers: Bool, rest: Bool = false) async {
         problem = nil
         guard await opener.open(handoff) else {
             problem = handoff.app == .google ? "Couldn’t open Google Maps. Stay in Coast." : TripMaps.openFailure + " Stay in Coast."
@@ -506,6 +665,14 @@ final class TripSession {
         }
         guard live else { return }
         navigator = handoff.app
+        if rest {
+            restElsewhere = true
+            // A check already out would bring the offer back once Apple has the trip.
+            checking?.cancel()
+            checking = nil
+            appleFaster = nil
+            refreshAt = nil
+        }
         if remembers { remember(handoff.app) }
         legChanged(speak: false)
         publish()
@@ -515,10 +682,12 @@ final class TripSession {
     func followInCoast() {
         guard live, navigator != .coast else { return }
         navigator = .coast
+        restElsewhere = false
         problem = nil
         remember(.coast)
         legChanged(speak: false)
         publish()
+        fetchLive()
     }
 
     private func remember(_ navigator: Navigator) { defaults.set(navigator.rawValue, forKey: Self.navigatorKey) }
@@ -528,7 +697,7 @@ final class TripSession {
     /// Off the route: Apple's way from here when a request is allowed, else a pointer back (S22).
     private func recover() {
         guard live, let guide, follower?.phase == .offRoute, recovery.state != .loading, let here = guide.fix?.spot else { return }
-        if gate.decide(now: clock()) == .reroute {
+        if mayReroute() {
             reroute(from: here)
         } else if recovery.state == .idle {
             recovery.back()
@@ -540,18 +709,28 @@ final class TripSession {
     private func reroute(from here: Spot) {
         guard let guide, let route = followed, let end = route.path.last else { return }
         let now = clock()
-        guard gate.decide(now: now) == .reroute else { recovery.back(); return }
+        guard mayReroute() else { recovery.back(); return }
         gate.request(at: now)
         save(force: true)
         voice.say("Rerouting.")
         let leg = guide.leg.id, was = (rejoin?.meters ?? 0) + (follower?.remaining ?? route.meters)
-        recovery.fetch(from: here, to: end, walking: route.walking, source: routeSource) { [weak self] result in
-            self?.rerouted(result, leg: leg, was: was)
+        // How much of the leg was still ahead. Unknown when the follower never joined, as after a resume.
+        let left = follower.flatMap { $0.phase == .acquiring ? nil : $0.remaining }
+        let source = PausedRoutes(source: routeSource, maps: maps, asked: now)
+        recovery.fetch(from: here, to: end, walking: route.walking, source: source) { [weak self] result in
+            self?.rerouted(result, leg: leg, was: was, left: left)
         }
     }
 
-    /// Swaps the frozen route in place. The recording, the other legs and the trip check carry on.
-    private func rerouted(_ result: Result<[FrozenRoute], PlanFailure>, leg: Int, was: Double) {
+    /// The trip's own spacing and cap, and Apple Maps' pause, shared with Plan.
+    private func mayReroute() -> Bool {
+        let now = clock()
+        return gate.decide(now: now) == .reroute && maps.allows(at: now)
+    }
+
+    /// Swaps the frozen route in place. The recording, the other legs and the trip check carry on. `left` is how much
+    /// of the old route was still ahead, nil when unknown.
+    private func rerouted(_ result: Result<[FrozenRoute], PlanFailure>, leg: Int, was: Double, left: Double?) {
         guard live, let guide, guide.state == .active, guide.leg.id == leg, navigator == .coast, follower?.phase != .following else {
             recovery.cancel()
             return
@@ -560,7 +739,7 @@ final class TripSession {
         let found = (try? result.get()) ?? []
         guard let best = pick(found, walking: followed?.walking ?? false) else {
             let failure: PlanFailure = if case .failure(let failure) = result { failure } else { .noRoute }
-            gate.failed(failure, at: now)
+            gate.failed(failure, at: now, maps: maps)
             // Only a resume asks before the follower ever joined. Its reroute is owed again, after the backoff.
             if follower?.phase == .acquiring { pendingReroute = true }
             save(force: true)
@@ -569,21 +748,28 @@ final class TripSession {
         }
         gate.landed()
         // Apple's way steps straight back onto the route, as quick: the same route, and a pointer to it.
-        if let old = followed, let follower, ranking().prefersRejoin(best, old: old, along: follower.along, start: now) {
+        if let old = followed, let follower, let join = ranking().rejoin(best, old: old, along: follower.along, start: now) {
+            joining = (leg, RouteIndex(best.path), join.lead, join.merge)
             recovery.back()
             save(force: true)
             publish()
             return
         }
         recovery.cancel()
+        joining = nil
         routes[leg] = best
+        // Apple's time was compared with the old route.
+        appleFaster = nil
         revision += 1
         let follower = RouteFollower(route: best)
         self.follower = follower
         let longer = Int(((best.meters - was) / pace(guide.leg, walking: best.walking) / 60).rounded())
         note = RouteNote(text: longer > 0 ? "New route · \(longer) min longer" : "New route", at: now)
         if let cue = follower.cues.first(where: { $0.turn != .arrive }) { voice.say("Next, " + cue.text.prefix(1).lowercased() + cue.text.dropFirst()) }
-        promises?.rerouted(trip: guide.id)
+        // A skate leg is compared with its new way. Without its progress, it is only noted as rerouted.
+        let skating = guide.leg.skates ? left.map { (leg: guide.legs[..<guide.index].filter(\.skates).count,
+                                                     way: ranking().way(best, left: $0, mode: guide.option.battery?.mode, start: now)) } : nil
+        promises?.rerouted(trip: guide.id, skating: skating)
         save(force: true)
         publish(tap: WatchNav.Tap(id: "\(revision).reroute", kind: .alert))
         armWake()
@@ -604,12 +790,18 @@ final class TripSession {
         return leg.miles * 1609.344 / (leg.minutes * 60)
     }
 
-    /// The nearest part of the route ahead, for "Back to route": where it is, how far and which way.
+    /// "Back to route": where it is, how far and which way. Where Apple's way joins the kept route while the rider is
+    /// still on that way before the join, as far as along it; otherwise the nearest part of the route ahead.
     var rejoin: (spot: Spot, meters: Double, heading: String)? {
-        guard let follower, let here = guide?.fix?.spot,
-              let match = follower.index.matches(here, from: follower.along).first else { return nil }
-        let spot = follower.index.spot(at: match.along)
+        guard let follower, let guide, let here = guide.fix?.spot else { return nil }
         let names = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"]
+        if let joining, joining.leg == guide.leg.id,
+           let onWay = joining.way.matches(here).first, onWay.offset <= RouteFollower.joinMeters, onWay.along < joining.lead {
+            let spot = follower.index.spot(at: joining.merge)
+            return (spot, joining.lead - onWay.along, names[Int((here.bearing(to: spot) + 22.5) / 45) % 8])
+        }
+        guard let match = follower.index.matches(here, from: follower.along).first else { return nil }
+        let spot = follower.index.spot(at: match.along)
         return (spot, match.offset, names[Int((here.bearing(to: spot) + 22.5) / 45) % 8])
     }
 
@@ -651,6 +843,8 @@ final class TripSession {
             // A new leg starts clean: the rest of this batch belongs to the old one.
             guard live, leg == current else { break }
         }
+        // A fix short of the station is what lets a live miss be claimed.
+        if live, !silent, let notice = guide.noteMissed(now: guide.now) { announce(notice, tap: &tap) }
         recover()
         save()
         armWake()
@@ -668,7 +862,7 @@ final class TripSession {
         }
         guard (0...RouteFollower.worstAccuracy).contains(fix.accuracy), clock().timeIntervalSince(fix.time) <= RouteFollower.oldest,
               (follower.index.matches(fix.spot).first?.offset ?? .infinity) > max(RouteFollower.joinMeters, fix.accuracy) else { return }
-        if gate.decide(now: clock()) == .reroute {
+        if mayReroute() {
             pendingReroute = false
             reroute(from: fix.spot)
         } else if recovery.state == .idle {
@@ -702,6 +896,8 @@ final class TripSession {
         if let closeAt { times.append(closeAt) }
         if let ending, ending.resumable { times.append(ending.until) }
         if let offerUntil { times.append(offerUntil) }
+        if refreshes, fetching == nil, let refreshAt { times.append(refreshAt) }
+        if let staleAt { times.append(staleAt) }
         wakeAt = times.min()
         guard let wakeAt else { return }
         let wait = max(0.5, wakeAt.timeIntervalSince(clock()))
@@ -734,8 +930,108 @@ final class TripSession {
         } else {
             tick()
             if let keepAliveAt, now >= keepAliveAt { keepWatchListening() }
+            if let refreshAt, now >= refreshAt { fetchLive() }
+            if let staleAt, now >= staleAt {
+                self.staleAt = nil
+                publish()
+            }
         }
         armWake()
+    }
+
+    // MARK: Live times (S23)
+
+    /// Live times refresh from the trip's start until the rider gets off the last train or bus, on screen or not: a
+    /// guided trip keeps Coast running for its location updates, so the timer still fires in a pocket.
+    var refreshes: Bool { live && !silent && guide?.refreshes == true }
+    /// Low Power Mode, read when the next fetch is timed.
+    @ObservationIgnored var lowPower: () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    /// On a ride with Coast off screen in Low Power Mode, live times come at most this often.
+    static let lowPowerEvery: TimeInterval = 120
+    /// When the last live fetch finished, so a change of cadence counts from it.
+    @ObservationIgnored private var fetchedAt: Date?
+
+    /// Seconds to the next live fetch: the guide's 30 s, doubling after failures. On a ride with Coast off screen in Low
+    /// Power Mode, at least 2 min: Apple asks apps to reduce activity then, and with the phone in a pocket nothing on
+    /// screen needs the times sooner. The Lock Screen and Watch still get each one.
+    private func refreshDelay(_ guide: TripGuide) -> TimeInterval {
+        let slow = !foreground && guide.leg.kind == .ride && lowPower()
+        return slow ? max(guide.refreshDelay, Self.lowPowerEvery) : guide.refreshDelay
+    }
+
+    /// Low Power Mode or the screen changed: the next fetch is timed again, from the last one.
+    private func retime() {
+        guard let guide, refreshes, fetching == nil, refreshAt != nil else { return }
+        refreshAt = (fetchedAt ?? clock()) + refreshDelay(guide)
+        armWake()
+    }
+    /// Coast's own runs say nothing while another app guides the rest of the trip.
+    private var silent: Bool { restElsewhere && navigator != .coast }
+    private var restText: String { "Rest of trip in \(navigator == .google ? "Google Maps" : "Apple Maps")" }
+
+    /// Fetches now, unless a fetch is already on its way.
+    private func fetchLive() {
+        guard refreshes, fetching == nil else { return }
+        refreshAt = nil
+        fetching = Task { [weak self] in
+            await self?.refreshLive()
+            // Cancelled by the trip's end: a later trip's fetch is not this one's to clear.
+            guard !Task.isCancelled else { return }
+            self?.fetching = nil
+            self?.armWake()
+        }
+    }
+
+    /// One refresh: new times, then the miss check, what changed enough to say, Apple's check and every surface.
+    private func refreshLive() async {
+        guard let guide, refreshes else { return }
+        await guide.refresh()
+        guard live, self.guide === guide, guide.state == .active else { return }
+        fetchedAt = clock()
+        refreshAt = guide.refreshes ? clock() + refreshDelay(guide) : nil
+        var tap: WatchNav.Tap?
+        let now = guide.now
+        if !silent, let notice = guide.noteMissed(now: now) ?? guide.takeNotice(now: now) { announce(notice, tap: &tap) }
+        checkApple()
+        save()
+        publish(tap: tap)
+    }
+
+    /// Said once: by voice when turn voice is on, one haptic, and on the Lock Screen and the Watch.
+    private func announce(_ notice: TripGuide.LiveNotice, tap: inout WatchNav.Tap?) {
+        let now = clock()
+        voice.say(notice.text.replacingOccurrences(of: " · ", with: ", "))
+        alerts.haptic(success: notice.good)
+        note = RouteNote(text: notice.text, at: now)
+        noticeAlert = AlertConfiguration(title: "\(notice.text)", body: "", sound: .default)
+        tap = WatchNav.Tap(id: "live.\(Int(now.timeIntervalSince1970))", kind: .alert)
+    }
+
+    // MARK: Apple re-check (S21)
+
+    /// Before boarding, at each re-time and at most once per 2 min: Apple Maps' transit arrival from here. Offered when
+    /// at least 5 min sooner than Coast's own; never taken on its own. Only with Coast on screen, where the offer shows:
+    /// in a pocket Apple isn't sent the rider's place for nothing. Back on screen, the fetch
+    /// at once asks again.
+    private func checkApple() {
+        guard let apple, let guide, guide.state == .active, foreground, !silent, checking == nil, !guide.boardedAny,
+              let end = guide.destinationSpot else {
+            if guide?.boardedAny == true { appleFaster = nil }
+            return
+        }
+        let now = clock()
+        guard now.timeIntervalSince(appleAsked) >= Self.appleEvery else { return }
+        appleAsked = now
+        let leaving = guide.now
+        checking = Task { [weak self] in
+            let theirs = await apple.transitArrival(to: end, leaving: leaving)
+            // Cancelled by the trip's end: a later trip's check is not this one's to clear.
+            guard let self, !Task.isCancelled else { return }
+            self.checking = nil
+            guard self.guide === guide, guide.state == .active, !guide.boardedAny else { self.appleFaster = nil; return }
+            let saves = theirs.map { guide.doorArrival(now: guide.now).timeIntervalSince($0) } ?? 0
+            self.appleFaster = saves >= Self.appleBetter ? Int((saves / 60).rounded()) : nil
+        }
     }
 
     func tick() {
@@ -761,10 +1057,11 @@ final class TripSession {
                 tap = WatchNav.Tap(id: "\(revision).\(cue.ordinal).\(stage.rawValue)", kind: .turn)
             case .offRoute:
                 // A new route says "Rerouting" when it's asked for; a pointer says this.
-                if gate.decide(now: clock()) == .pointer { voice.say("Off route.") }
+                if !mayReroute() { voice.say("Off route.") }
                 tap = WatchNav.Tap(id: "\(revision).off.\(sequence)", kind: .alert)
             case .backOnRoute:
                 recovery.cancel()
+                joining = nil
                 voice.say("Back on route.")
             case .uncertain:
                 voice.stop()
@@ -800,6 +1097,7 @@ final class TripSession {
 
     private func boardChanged(_ mine: Int) {
         guard mine == observing, let guide else { return }
+        noteQuietStart(guide)
         guide.sync()
         if live { publish() }
         observeBoard()
@@ -816,14 +1114,25 @@ final class TripSession {
             return
         }
         if guide.index != leg {
-            if leg >= 0 {
+            // The rest of the trip handed to Maps stays there through every leg until the rider comes back: reaching a
+            // station Apple's way shares isn't a choice of Coast's train.
+            if leg >= 0, !silent {
                 // Another app had the last leg. Coast takes the next: Maps can't be opened from the background.
                 navigator = .coast
+                restElsewhere = false
                 // A reroute a resume owed was for the last leg's route.
                 pendingReroute = false
             }
             leg = guide.index
             legChanged(speak: true)
+            if guide.boardedAny { appleFaster = nil }
+            // Off the last train or bus: nothing left to refresh. A new ride ahead keeps the timer, re-timed for the new
+            // leg, so a ride entered in a pocket in Low Power Mode waits its 2 min at once.
+            if !refreshes {
+                refreshAt = nil
+            } else if fetching == nil {
+                if refreshAt == nil { refreshAt = clock() + refreshDelay(guide) } else { retime() }
+            }
         }
         if publishing {
             publish()
@@ -844,7 +1153,7 @@ final class TripSession {
         let route = navigator == .coast && guide.leg.kind != .ride ? routes[guide.leg.id] : nil
         follower = route.map(RouteFollower.init)
         location.start(precision)
-        if speak, navigator == .coast { voice.say(guide.leg.title) }
+        if speak, navigator == .coast { voice.say(guide.leg.title.replacingOccurrences(of: " · ", with: ", ")) }
         save(force: true)
     }
 
@@ -867,6 +1176,14 @@ final class TripSession {
         location.stop()
         recovery.cancel()
         note = nil
+        // Nothing of live times outlives the trip: no fetch, Apple check or wake for them.
+        fetching?.cancel()
+        fetching = nil
+        checking?.cancel()
+        checking = nil
+        refreshAt = nil
+        staleAt = nil
+        appleFaster = nil
         let final = arrived || ending != nil
         if arrived, navigator == .coast {
             voice.say("You’ve arrived.")
@@ -905,6 +1222,8 @@ final class TripSession {
             return .init(phase: .ended, symbol: "flag.slash.fill", text: "Trip ended · \(ending.reason.text)", recording: recording)
         }
         let leg = guide.leg
+        // The rest of the trip in Maps: Coast's own leg may not be Maps' way.
+        if silent { return .init(phase: .maps, symbol: "map.fill", text: restText, recording: recording) }
         if navigator != .coast { return .init(phase: .maps, symbol: leg.symbol, text: leg.title, recording: recording) }
         guard let follower else { return .init(phase: .leg, symbol: leg.symbol, text: leg.title, recording: recording) }
         switch follower.phase {
@@ -939,20 +1258,56 @@ final class TripSession {
         }
     }
 
-    /// The banner, Lock Screen and Watch state, with the reroute note while it shows.
+    /// The banner, Lock Screen and Watch state, with the note while it shows, else the transit time it waits for.
     private var shown: TripAttributes.ContentState {
         var state = state
-        state.note = rerouteNote
+        state.note = rerouteNote ?? transitNote
         return state
+    }
+
+    /// The moment the live time shown, on board or aimed for, becomes too old to call live. Nil for scheduled times.
+    private var shownStaleAt: Date? {
+        guard let guide, guide.state == .active else { return nil }
+        let run = guide.leg.kind == .ride ? guide.boardedRun : guide.aimedRun
+        guard let run, run.source != .scheduled, let fetched = run.fetched else { return nil }
+        let left = fetched.addingTimeInterval(LiveTransit.staleAfter).timeIntervalSince(guide.now)
+        return left > 0 ? clock().addingTimeInterval(left) : nil
+    }
+
+    /// "L 1:45 AM · live" on the way to a station, "Arrive 2:15 AM · scheduled" on board: no countdown, so it changes
+    /// only when the times do (Lifecycle L8).
+    var transitNote: String? {
+        guard live, let guide, guide.state == .active, navigator == .coast else { return nil }
+        let now = guide.now
+        // Live data too old to call live is never relabeled scheduled.
+        if let run = guide.shownArrival(now: now) { return "Arrive " + TripTiming.note(run, arriving: true, now: now) }
+        // A ride with no run left has no time, and never borrows a later ride's.
+        guard guide.leg.kind != .ride, let next = guide.nextRide, let ride = guide.legs[next].ride, let run = guide.aimedRun, guide.aim?.leg == next else { return nil }
+        return "\(ride.line) " + TripTiming.note(guide.shown(run, leg: next, now: now), arriving: false, now: now)
+    }
+
+    /// Remembers a guide start asked with trip workouts Off until it lands or fails. A start that
+    /// failed lets go here; one that lands is taken by `stampRide` from the ride's first packet.
+    private func noteQuietStart(_ guide: TripGuide) {
+        guard let consent, consent.trip == guide.id, !consent.tracks else { return }
+        if guide.starting {
+            if quietStart == nil { quietStart = clock() }
+        } else if quietStart != nil, guide.sessionState.ride == nil, !guide.sessionState.awaiting {
+            quietStart = nil
+        }
     }
 
     private func publish(alert: AlertConfiguration? = nil, tap: WatchNav.Tap? = nil) {
         guard live else { return }
+        if let guide { noteQuietStart(guide) }
         let now = clock()
+        staleAt = shownStaleAt
         // Voice off mutes the voice only. The alert is what reaches the Lock Screen and the Watch with the screen off,
-        // so it always goes.
-        activity.update(shown, alert: alert, at: now, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
-                        deadline: deadline)
+        // so it always goes, and so does a big change's notice (S23).
+        let notice = noticeAlert
+        noticeAlert = nil
+        activity.update(shown, alert: notice ?? alert, at: now, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                        deadline: deadline, liveUntil: staleAt)
         sendWatch(tap: tap)
     }
 
@@ -1004,7 +1359,7 @@ final class TripSession {
         let state = state
         var nav = WatchNav(trip: guide.id, sequence: max(sequence + 1, tenths), sentAt: now, validUntil: now + TripActivity.freshFor, ended: ended,
                            leg: guide.leg.kind == .ride ? .transit : guide.leg.kind == .walk ? .walk : .skate,
-                           title: WatchNav.clip(guide.leg.title), symbol: state.symbol, distance: state.distance,
+                           title: WatchNav.clip(silent ? restText : guide.leg.title), symbol: state.symbol, distance: state.distance,
                            text: WatchNav.clip(state.text), status: status.map(WatchNav.clip),
                            progress: follower?.progress ?? 0, tap: tap)
         nav.workout = workout ? true : nil
@@ -1014,9 +1369,9 @@ final class TripSession {
             nav.path = Self.thin(slice, to: WatchNav.maximumPoints).map { WatchNav.Point(lat: $0.lat, lon: $0.lon) }
             nav.position = WatchNav.Point(lat: here.lat, lon: here.lon)
         }
-        if let ride = guide.leg.ride {
-            nav.transit = .init(line: WatchNav.clip(ride.line), board: WatchNav.clip(ride.from.name), exit: WatchNav.clip(ride.to.name),
-                                stops: ride.stops, stopsLeft: stopsPassed > 0 ? ride.stops.map { max(0, $0 - stopsPassed) } : nil)
+        // Maps has the rest of the trip: no Coast train card or action on the wrist.
+        if let ride = guide.leg.ride, !silent {
+            nav.transit = transit(ride, guide: guide, now: guide.now)
         }
         // Moving along changes the distance every second. Send when what the Watch shows changes, a tap is due,
         // or every five seconds so it stays fresh.
@@ -1025,6 +1380,47 @@ final class TripSession {
         sequence = nav.sequence
         lastNav = nav
         watch.send(nav: nav)
+    }
+
+    /// The train or bus leg for the Watch: what to do, where it goes, its time and where that time comes from, and the
+    /// next stop (S21 §3.7.3 item 5). Older Watches read only the first five fields.
+    private func transit(_ ride: TransitRide, guide: TripGuide, now: Date) -> WatchNav.Transit {
+        // Never a guess: with no stop count from the timetable, no number.
+        let stopsLeft = stopsPassed > 0 ? ride.stops.map { max(0, $0 - stopsPassed) } : nil
+        let run = guide.shownArrival(now: now)
+        let departs = run?.departs ?? ride.departs ?? ride.scheduledDeparts
+        // Only evidence says where the train is: stops counted above ground, or a live arrival. A scheduled time alone,
+        // as underground, never says Exit or names the next stop as fact: a late train must never lead to getting off
+        // early.
+        let liveArrival = run.flatMap { TripTiming.shownSource($0, now: now) == .live ? $0.arrives : nil }
+        // A stop counted above ground means aboard, whatever the timetable says.
+        let action = if stopsLeft.map({ $0 <= 1 }) ?? false || (liveArrival.map { now >= $0 - 60 } ?? false) {
+            "Exit"
+        } else if stopsPassed == 0, let departs, now < departs {
+            "Board"
+        } else {
+            "Ride"
+        }
+        // The next call not yet passed: counted above ground, or placed by the train's own current calls. Otherwise an
+        // estimate, never a fact, by the run's latest time at each of the leg's stops: a live time at the exit alone
+        // places no stop between.
+        let calls = ride.calls
+        let placed = stopsPassed > 0 ? nil : guide.liveNextStop(now: now)
+        let latest = Dictionary((run?.calls ?? []).map { ($0.stop, $0.arrives) }, uniquingKeysWith: { first, _ in first })
+        let next = stopsPassed > 0 ? calls.dropFirst(stopsPassed + 1).first
+            : placed ?? calls.dropFirst().first { (latest[$0.stop] ?? $0.arrives) > now }
+        let known = stopsPassed > 0 || placed != nil
+        let shown = run.flatMap { TripTiming.shownSource($0, now: now) }
+        let source = shown.map { $0 == .scheduled ? "scheduled" : $0 == .live ? "live" : "live boarding" }
+        return WatchNav.Transit(line: WatchNav.clip(ride.line), board: WatchNav.clip(ride.from.name), exit: WatchNav.clip(ride.to.name),
+                                stops: ride.stops, stopsLeft: stopsLeft, action: action,
+                                // A swapped line or an unknown sign: the stop to get off, as the phone says.
+                                toward: ride.swapped || ride.toward.isEmpty ? nil : WatchNav.clip(ride.toward),
+                                departs: departs, source: source, next: known ? next.map { WatchNav.clip($0.name) } : nil,
+                                arrives: run?.arrives, nextAbout: known ? nil : next.map { WatchNav.clip($0.name) },
+                                to: ride.swapped || ride.toward.isEmpty ? WatchNav.clip(ride.to.name) : nil,
+                                // The Watch ages a live time on its own if this phone goes quiet.
+                                fetched: shown == .scheduled ? nil : run?.fetched)
     }
 
     /// Tenths of a second since the trip began: far inside 32 bits for any trip, and it keeps growing across a resume
