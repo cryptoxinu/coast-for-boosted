@@ -2,6 +2,13 @@
 
 Coast is an independent iPhone and Apple Watch app for Boosted skateboards, for riders who lost the original app. It connects to the board over Bluetooth, works out which board you have, and shows charge, speed, odometer and a range estimate that learns from how you ride. There is no Coast account. Your ride log lives on your iPhone, and you can choose whether to save Watch workouts to Apple Health.
 
+<p align="center">
+  <img src="docs/screenshots/board.png" width="180" alt="Board screen for a Mini X at 82% with about 4.3 miles left">
+  <img src="docs/screenshots/plan.png" width="180" alt="Plan for a trip to Washington Square Park: skate and take the L, 23 minutes, 60% charge on arrival">
+  <img src="docs/screenshots/directions.png" width="180" alt="Directions for the first leg of the trip: skate to Bedford Av">
+  <img src="docs/screenshots/ride-map.png" width="180" alt="Recorded ride on a map colored by energy use">
+</p>
+
 **Coast has only been ridden on a Mini X.** The other models use the same Bluetooth profile and are set up from Boosted's published specs, but nobody has confirmed them on real hardware yet. Start with the demo, and leave controls locked on your first connection.
 
 You can build Coast for personal use and share the source for free under the [noncommercial terms](TERMS.md). Commercial use and sharing compiled apps need written permission.
@@ -55,6 +62,13 @@ After that, Coast connects on its own when you open it, and disconnects about 30
 - **Widgets and Apple Watch.** See charge and range on the Home and Lock Screens, follow a ride or trip in a Live Activity, and start or end rides from the Watch. During guidance, the Watch shows turns and taps your wrist. The Watch tells the iPhone whether a trip workout started. If it can't start, the iPhone reminds you to keep Coast open on the Watch for turns.
 - **Workout settings.** In **Garage → Apple Watch**, **Track trips as Watch workouts** is on by default. Each trip keeps the choice you made at the start, even when you resume it. **Save rides to Health** controls saving separately.
 
+<p align="center">
+  <img src="docs/screenshots/watch-board.png" height="220" alt="Apple Watch showing board speed, charge, distance and heart rate">
+  <img src="docs/screenshots/watch-ride.png" height="220" alt="Apple Watch ride screen with time, heart rate and an End button">
+  <img src="docs/screenshots/widget-home.png" height="220" alt="Large Home Screen widget with charge, range, odometer and recent rides">
+  <img src="docs/screenshots/widget-lock.png" height="220" alt="Lock Screen widgets showing charge and range">
+</p>
+
 ## Your board's look
 
 Coast shows a picture of your model from the top. Tap it to see the underside. To use your own board instead, go to **Garage → Name & dashboard → Use a photo of your board**. Shoot the top of the board from above on a plain floor. Coast cuts the board out of the photo when it can. The photo stays on your iPhone and isn't backed up.
@@ -64,6 +78,11 @@ Coast shows a picture of your model from the top. Tap it to see the underside. T
 Coast assumes the stock wheels and pulley for your model. If you changed them, enter your wheel diameter and wheel pulley teeth in **Garage → Wheels**, and give the setup a name if you like. Distance, speed and range scale from there, assuming the stock motor pulley. Coast can't check that a wheel or pulley fits your board.
 
 For better accuracy, calibrate against a measured ride of at least a mile, or accept the GPS suggestion after a clean ride. Range is an estimate. Don't use it as a safety instrument.
+
+<p align="center">
+  <img src="docs/screenshots/range-map.png" width="180" alt="Map of how far the board can reach on the current charge in Expert mode">
+  <img src="docs/screenshots/battery-range.png" width="180" alt="Battery and range details: Coast's estimate, the rated range and what it learned from recent rides">
+</p>
 
 ## Lights and ride modes
 
